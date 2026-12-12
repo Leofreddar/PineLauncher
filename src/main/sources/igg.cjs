@@ -4,6 +4,8 @@ const priority = ['gofile', 'bowfile', 'mega.nz', 'sendcm', 'megaup.net', 'click
 
 module.exports = (config, fetcher) => source(config, {
   sections: [['popular', 'Popular'], ['added', 'Recently Added'], ['action', 'Action'], ['horror', 'Horror'], ['racing', 'Racing']],
+  torrentPages: [{ host: 'magnet.urlbluemedia.shop', paths: ['/url-generator.php', '/get-url.php'] }],
+  simultaneousMirrors: ['GoFile'],
   browserOffers({ html, url }) {
     const groups = new Map();
     for (const [, title, markup] of html.matchAll(/<p\b[^>]*>\s*<(?:b|strong)\b[^>]*>\s*Link ([\w. -]{1,35}):\s*<\/(?:b|strong)>([\s\S]*?)<\/p>/gi)) {
@@ -25,13 +27,16 @@ module.exports = (config, fetcher) => source(config, {
     const offers = [...new Set([...priority, ...groups.keys()])].map(key => groups.get(key)).filter(Boolean);
     const torrent = anchors(html).find(link => /\bTorrent Link$/i.test(link.text) &&
       url(link.href)?.hostname === 'pcgamestorrents.com' && /\.html$/i.test(url(link.href).pathname));
-    if (torrent) offers.push([{ url: url(torrent.href), method: 'GET', mirror: 'Torrent', transfer: 'torrent', timeout: 50000 }]);
+    if (torrent) offers.unshift([{ url: url(torrent.href), method: 'GET', mirror: 'Torrent', transfer: 'torrent',
+      timeout: 40000, automaticTimeout: 17000 }]);
     return offers;
   },
   browserSteps: [
     { path: '/url-generator.php', button: '#btn-download[href]:not(.disabled)',
       cooldown: '#btn-download.disabled', countdown: '#countdown' },
-    { host: 'pcgamestorrents.com', path: '/', button: 'a[href^="https://magnet.urlbluemedia.shop/url-generator.php"]' },
+    { host: 'pcgamestorrents.com', path: '/', button: 'a[href^="https://magnet.urlbluemedia.shop/url-generator.php"]',
+      follow: { host: 'magnet.urlbluemedia.shop', path: '/url-generator.php' } },
+    { host: 'magnet.urlbluemedia.shop', path: '/get-url.php', button: 'a[href^="magnet:?"]' },
     { host: 'gofile.io', path: '/d/', button: 'button.btn-secondary', text: 'Download' },
     { host: '1fichier.com', path: '/', button: '#f1 button#dlw:not(:disabled)', cooldown: '#f1 button#dlw:disabled',
       countdown: '#f1 button#dlw' },

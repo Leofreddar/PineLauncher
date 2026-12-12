@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { archiveFilename } = require('../src/main/archive.cjs');
 const { buildSources } = require('../src/main/sources/index.cjs');
+const { Catalog } = require('../src/main/catalog.cjs');
 const settings = require('../sources.json');
 
 test('accepts Ocean attachment names and rejects path separators and Windows device names', () => {
@@ -50,4 +51,14 @@ test('IGG searches its public results path and keeps themed headlines, genres, a
   assert.equal(first.next, 2);
   await source.browse('search', first.next, 'hollow knight');
   assert.deepEqual(requested, ['/search/hollow%20knight/', '/search/hollow%20knight/page/2/']);
+});
+
+test('Popular returns Ocean listings when Ocean is the only selected provider', async () => {
+  const catalog = new Catalog(async url => {
+    assert.equal(new URL(url).hostname, 'oceanofgames.com');
+    return new Response('<!-- post --><div><a href="/fixture-free-download/" rel="bookmark">Fixture Free Download</a></div><!-- /post -->',
+      { headers: { 'content-type': 'text/html' } });
+  });
+  const result = await catalog.page('popular', 0, '', { providers: ['ocean'] });
+  assert.deepEqual(result.games.map(game => [game.title, game.providerId]), [['Fixture', 'ocean']]);
 });

@@ -87,6 +87,9 @@ kbd { font: 11px "Segoe UI", sans-serif; color: var(--muted); white-space: nowra
 .downloads-group h2 { margin-bottom: 10px; }
 .download-list { display: grid; gap: 8px; }
 .transfer-card { display: flex; align-items: center; gap: 14px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
+.transfer-card[draggable="true"] { cursor: grab; }
+.transfer-card.drop-before { border-top-color: var(--text); box-shadow: 0 -2px var(--text); }
+.transfer-card.drop-after { border-bottom-color: var(--text); box-shadow: 0 2px var(--text); }
 .transfer-link { display: flex; align-items: center; flex: 1; min-width: 0; gap: 12px; text-align: left; }
 .transfer-link .name, .library-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .transfer-link:hover .name { text-decoration: underline; }

@@ -168,7 +168,7 @@ class DownloadQueue {
     if (game.mirror) {
       browserOffers = browserOffers?.filter(offer => offer[0]?.mirror === game.mirror);
       if (!browserOffers?.length) throw new Error('This game no longer lists that mirror.');
-    } else browserOffers = browserOffers?.filter(offer => offer[0]?.transfer !== 'torrent');
+    } else if (game.update) browserOffers = browserOffers?.filter(offer => offer[0]?.transfer !== 'torrent');
     const parts = game.mirror ? [] : uniqueArchives(await source.extractPartsAsync(html, game.page, Boolean(browserOffers?.length), control?.signal));
     if (!parts.length && !browserOffers?.length) throw new Error('This listing did not provide an archive PineLauncher can download.');
     const advertised = source.size?.(html);

@@ -206,16 +206,15 @@ internal static class PineRunner
         if (broad.Exists(path => game.Equals(path, StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException("Select a dedicated game folder instead of a folder shared by multiple apps or personal files.");
 
-        CopyTree(game, Path.Combine(session, "game"), drive, 64L * 1024 * 1024 * 1024, 200000, null);
+        CopyTree(game, Path.Combine(session, "game"), drive);
     }
 
-    static void CopyTree(string source, string destination, DriveInfo drive, long limit, int itemLimit, string skip) {
+    static void CopyTree(string source, string destination, DriveInfo drive) {
         if (ContainsPath(source, destination) || ContainsPath(destination, source) || Directory.Exists(destination))
             throw new InvalidOperationException("The copy destination must be a new, separate folder.");
         // Use extended paths for ordinary local NTFS file operations, after validating the roots.
         source = @"\\?\" + source;
         destination = @"\\?\" + destination;
-        if (skip != null) skip = @"\\?\" + skip;
         Directory.CreateDirectory(destination);
         var pending = new Stack<Tuple<string, string>>();
         pending.Push(Tuple.Create(source, destination));
@@ -223,13 +222,11 @@ internal static class PineRunner
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         const FileAttributes blocked = FileAttributes.ReparsePoint | FileAttributes.Offline | FileAttributes.Encrypted | FileAttributes.Device;
         var buffer = new byte[1024 * 1024];
-        long total = 0;
         int count = 0;
         while (pending.Count > 0) {
             var pair = pending.Pop();
             foreach (string input in Directory.EnumerateFileSystemEntries(pair.Item1)) {
-                if (skip != null && input.Equals(skip, StringComparison.OrdinalIgnoreCase)) continue;
-                if (++count > itemLimit) throw new InvalidOperationException("The folder contains too many files to copy safely.");
+                if (++count > 200000) throw new InvalidOperationException("The folder contains too many files to copy safely.");
                 string name = Path.GetFileName(input);
                 if (unsupportedName.IsMatch(name)) throw new InvalidOperationException("A game file has an unsupported Windows filename.");
                 var attributes = File.GetAttributes(input);
@@ -243,8 +240,6 @@ internal static class PineRunner
                 }
                 // Stream only the file contents into a new file, without copying links, ACLs or alternate streams.
                 using (var reader = new FileStream(input, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan)) {
-                    total += reader.Length;
-                    if (total > limit) throw new InvalidOperationException("The folder exceeds the permitted copy size.");
                     if (drive.AvailableFreeSpace < reader.Length + 2L * 1024 * 1024 * 1024)
                         throw new InvalidOperationException("Free more space on the launch-copy drive and try again.");
                     using (var writer = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536)) {
@@ -265,7 +260,7 @@ internal static class PineRunner
     static void Publish(string source, string destination) {
         CheckFolder(source);
         CheckFolder(Path.GetDirectoryName(destination));
-        CopyTree(source, destination, LocalNtfs(destination), 64L * 1024 * 1024 * 1024, 200000, null);
+        CopyTree(source, destination, LocalNtfs(destination));
     }
 
     static string ExitCode(uint code) {
@@ -511,7 +506,7 @@ internal static class PineRunner
             }
             uint result;
             Check(GetExitCodeProcess(child.Process, out result), "Read sandbox exit code");
-            if (result == 0) {
+            if (result == 0 || (storage != null && !ActiveChildren(job))) {
                 while (ActiveChildren(job)) {
                     if (storage != null && StopRequested(stopMarker, job, ref stopping)) return 249;
                     int storageIssue = StorageCheck(storage, job, false);
@@ -520,7 +515,10 @@ internal static class PineRunner
                 }
                 int finalIssue = StorageCheck(storage, job, true);
                 if (finalIssue != 0) return finalIssue;
-                if (storage != null) storage.Capture();
+                if (storage != null) {
+                    storage.Capture();
+                    Console.WriteLine("STORAGE_CAPTURED");
+                }
             }
             if (result != 0) {
                 CloseHandle(output);

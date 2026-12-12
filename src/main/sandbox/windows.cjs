@@ -53,7 +53,7 @@ function run(binary, args, onExit, windowRequired = false) {
     if (!started.ok) started.reject(new Error(message.trim()));
     if (started.ok && failure) onExit?.(message.trim(), code);
     const storageBytes = code === 247 ? Number(/^STORAGE_LIMIT (\d+)$/m.exec(stdout)?.[1]) : 0;
-    completed({ code, stderr, failure, storageBytes });
+    completed({ code, stderr, failure, storageBytes, captured: /^STORAGE_CAPTURED$/m.test(stdout) });
   });
   return { start, done, stop: () => child.kill() };
 }
@@ -170,9 +170,9 @@ class WindowsSandbox {
       const cleanup = directory;
       const session = lease;
       handedOff = true;
-      void child.done.then(async ({ failure, storageBytes }) => {
+      void child.done.then(async ({ captured, storageBytes }) => {
         try {
-          if (!failure) await this.storage.publish(session, path.join(cleanup, 'captured-storage'));
+          if (captured) await this.storage.publish(session, path.join(cleanup, 'captured-storage'));
         } catch (error) {
           this.onExit?.({ id: game.id, message: 'Game storage could not be saved. The previous save was kept. ' + error.message });
         } finally {

@@ -364,6 +364,8 @@ async function handlers() {
     return catalog.shared(shared.providerId, shared.pathname);
   });
   bind('downloads', () => manager.snapshot());
+  bind('download-move', (id, anchor, after) => manager.move(id, anchor, after));
+  bind('download-requeue', id => manager.requeue(id));
   bind('download-cancel', id => manager.cancel(id));
   bind('download-clear', async id => {
     const record = manager.record(id);
@@ -392,7 +394,7 @@ async function handlers() {
     }
     return result;
   });
-  bind('download', async (id, mirror = '') => {
+  bind('download', async (id, mirror = '', afterCurrent = false) => {
     await installLocation.require();
     const installed = library.find(id) || library.snapshot().local.find(game => game.catalogId === id);
     if (installed) {
@@ -407,7 +409,7 @@ async function handlers() {
     if (library.detached(id) && (await fs.lstat(library.detached(id).target).catch(() => null))?.isFile()) {
       throw new Error('Add this game back to Library to use its existing installation.');
     }
-    return manager.enqueue({ ...entry, mirror }, provider);
+    return manager.enqueue({ ...entry, mirror }, provider, afterCurrent === true);
   });
   bind('download-setup', async id => {
     await installLocation.require();
@@ -477,19 +479,14 @@ async function handlers() {
     }
     return true;
   });
-  bind('library-uninstall', async id => {
+  bind('library-uninstall', async (id, confirmed) => {
+    if (confirmed !== true) return false;
     const game = library.find(id) || library.detached(id);
     const pending = !game && manager.canUninstall(id) && manager.record(id);
     if (!pending && (!game || !installer.canUninstall(game))) throw new Error('Only PineLauncher-managed game files can be uninstalled.');
     const maintenanceId = game?.id || id;
     if (sandbox.gameBusy(maintenanceId) || maintenance.has(maintenanceId)) throw new Error('Stop this game before uninstalling.');
     if (game?.catalogId && manager.hasActive(game.catalogId)) throw new Error('Cancel this game’s download before uninstalling.');
-    const answer = await dialog.showMessageBox(window, {
-      type: 'warning', title: 'Uninstall game', message: 'Uninstall ' + (game || pending.game).title + '?',
-      detail: pending ? 'The downloaded files move to the Recycle Bin.' : 'The installed folder moves to the Recycle Bin. Saved progress stays in PineLauncher.',
-      buttons: ['Cancel', 'Uninstall'], defaultId: 0, cancelId: 0
-    });
-    if (answer.response !== 1) return false;
     if (pending) {
       if (manager.record(id) !== pending) throw new Error('The download changed. Reopen the game.');
       await manager.uninstall(id, pathname => shell.trashItem(pathname), key => library.setSaved(pending.game, false));
@@ -603,7 +600,7 @@ async function handlers() {
     if (!game) throw new Error('This game is unavailable.');
     return external.request(window, game, await sandbox.storage.latest(game), 'explorer');
   });
-  playGame = async (id, permission = '') => {
+  playGame = async (id, permission = '', confirmed = false) => {
     const game = library.find(id) || (onlineId.test(id) && library.snapshot().local.find(entry => entry.catalogId === id));
     if (!game) throw new Error('Import a local executable before choosing Play.');
     if (!['', 'clipboard-write'].includes(permission)) throw new Error('This sandbox permission is unavailable.');
@@ -611,13 +608,7 @@ async function handlers() {
     requireGameTarget(game.target);
     if (sandbox.gameBusy(game.id)) return false;
     if (permission) {
-      if (!window) return false;
-      const answer = await dialog.showMessageBox(window, {
-        type: 'warning', title: 'Clipboard permission', message: 'Allow ' + game.title + ' to write to the clipboard?',
-        detail: 'For this launch, the game can replace what you have copied. Check clipboard contents before pasting.',
-        buttons: ['Cancel', 'Allow and play'], defaultId: 0, cancelId: 0
-      });
-      if (answer.response !== 1 || sandbox.gameBusy(game.id) || library.find(game.id)?.target !== game.target) return false;
+      if (!window || confirmed !== true || sandbox.gameBusy(game.id) || library.find(game.id)?.target !== game.target) return false;
     }
     return sandbox.launch(game, () => downloads.requirePrepared(game.target), Boolean(permission));
   };

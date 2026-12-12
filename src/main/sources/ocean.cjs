@@ -2,7 +2,7 @@ const { source, anchors, attributes, imageSource, openGraphImage, bytesFromStrin
 const genres = { action: '/category/action/', horror: '/category/horror/', racing: '/category/racing/' };
 
 module.exports = (config, fetcher) => source(config, {
-  sections: [['added', 'Recently Added'], ['action', 'Action'], ['horror', 'Horror'], ['racing', 'Racing']],
+  sections: [['popular', 'Popular'], ['added', 'Recently Added'], ['action', 'Action'], ['horror', 'Horror'], ['racing', 'Racing']],
   browserStart({ links }) {
     return links.find(item => item.method === 'POST');
   },

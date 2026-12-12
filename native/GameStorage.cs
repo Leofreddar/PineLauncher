@@ -134,7 +134,8 @@ internal sealed class GameStorage
     }
 
     internal int Check(bool final) {
-        if (!final && clock.ElapsedMilliseconds - lastCheck < 750) return 0;
+        long interval = original.Count >= 10000 ? 5000 : 750;
+        if (!final && clock.ElapsedMilliseconds - lastCheck < interval) return 0;
         lastCheck = clock.ElapsedMilliseconds;
         if (drive.AvailableFreeSpace < Reserve) return DiskExit;
         if (limit == 0) return 0;

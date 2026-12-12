@@ -55,6 +55,7 @@ function browserDownload({ source, start, referer, directory, space, report, con
   const steps = source.browserSteps || [];
   const mirror = start.mirror || source.displayName;
   const connection = 'Connecting to ' + mirror + '…';
+  const connectTimeout = (!start.interactive && start.automaticTimeout) || start.timeout || 70000;
   let state = '';
   let inspecting = false;
   let active;
@@ -62,10 +63,10 @@ function browserDownload({ source, start, referer, directory, space, report, con
   let settle;
   let deadline;
   let unsubscribe;
-  let verifying = false;
+  let connectUntil;
   let received = 0;
 
-  const address = value => httpAddress(value, site);
+  const address = value => httpAddress(value, site, 8192);
   const blobAddress = value => {
     try { return value.startsWith('blob:') && blobHosts.has(new URL(new URL(value).origin).hostname); }
     catch { return false; }
@@ -92,17 +93,21 @@ function browserDownload({ source, start, referer, directory, space, report, con
     state = message;
     report({ message, needsVerification });
   };
+  const waitStatus = () => {
+    if (start.mirror) setStatus('Waiting for ' + mirror + ' (' + Math.max(0, Math.ceil((connectUntil - Date.now()) / 1000)) + 's until timeout)…');
+  };
   const stop = message => finish(message);
   const cancel = () => { active?.cancel(); stop('Download cancelled.'); };
-  const handoff = value => {
+  const handoff = (value, fromPage = contents.getURL()) => {
     if (start.transfer === 'mega') {
       const mega = megaLink(value);
       if (mega && pages.has('mega.nz')) { finish(null, { mega }); return true; }
     }
     if (start.transfer === 'torrent') {
       const magnet = torrentLink(value);
-      const from = address(contents.getURL());
-      if (magnet && from && pages.has(from.hostname) && from.hostname !== site.hostname) {
+      const from = address(fromPage);
+      if (magnet && from && source.torrentPages?.some(entry =>
+        entry.host === from.hostname && entry.paths.includes(from.pathname))) {
         finish(null, { magnet });
         return true;
       }
@@ -120,9 +125,8 @@ function browserDownload({ source, start, referer, directory, space, report, con
       }, 25000);
       return;
     }
-    const timeout = verifying ? 180000 : (!start.interactive && start.automaticTimeout) || start.timeout || 70000;
-    deadline = setTimeout(() => stop(verifying ? 'Host verification timed out.' :
-      'No archive link became available before the connection timed out.'), timeout);
+    connectUntil = Date.now() + connectTimeout;
+    deadline = setTimeout(() => stop('No archive link became available before the connection timed out.'), connectTimeout);
   };
 
   session.setPermissionCheckHandler(() => false);
@@ -149,18 +153,15 @@ function browserDownload({ source, start, referer, directory, space, report, con
   };
   contents.on('will-navigate', stopUnknownNavigation);
   contents.on('will-redirect', stopUnknownNavigation);
-  contents.on('did-navigate', (_event, value) => {
-    const url = address(value);
-    if (start.interactive && url && pages.has(url.hostname) && !['/url-generator.php', '/get-url.php'].includes(url.pathname)) {
-      win.show();
-    }
-  });
   contents.on('did-fail-load', (_event, code, _description, value, mainFrame) => {
     if (mainFrame && code !== -3 && !active && allowed(value)) {
       stop('The download host is unavailable. Try again later.');
     }
   });
   contents.on('render-process-gone', () => stop('The background download session ended. Try again.'));
+  session.webRequest.onBeforeRedirect(details => {
+    if (details.resourceType === 'mainFrame' && !finished) handoff(details.redirectURL, details.url);
+  });
   session.webRequest.onResponseStarted(details => {
     if (!active && details.resourceType === 'mainFrame' && [404, 410, 429, 500, 502, 503, 504].includes(details.statusCode)) {
       stop('The download mirror returned HTTP ' + details.statusCode + '.');
@@ -197,8 +198,6 @@ function browserDownload({ source, start, referer, directory, space, report, con
       return;
     }
     active = item;
-    verifying = false;
-    win.hide();
     startDeadline();
     const partial = transfer.partial;
     let retries = 0;
@@ -247,10 +246,10 @@ function browserDownload({ source, start, referer, directory, space, report, con
   const poll = setInterval(async () => {
     if (finished || active || control?.paused || inspecting) return;
     const url = address(contents.getURL());
-    if (!url) return;
+    if (!url) return waitStatus();
     const candidates = steps.map((step, index) => ({ ...step, index })).filter(step => !completedSteps.has(step.index) &&
       url.pathname.startsWith(step.path) && (!step.host || url.hostname === step.host));
-    if (!candidates.length) return;
+    if (!candidates.length) return waitStatus();
     inspecting = true;
     try {
       const result = await contents.mainFrame.executeJavaScript(`((candidates, page) => {
@@ -271,7 +270,8 @@ function browserDownload({ source, start, referer, directory, space, report, con
             }
             continue;
           }
-          if (step.path === '/url-generator.php' && button.href && button.protocol === 'magnet:') return { handoff: button.href };
+          if (button.href && button.protocol === 'magnet:') return { handoff: button.href };
+          if (step.follow) return { index: step.index, follow: button.href };
           button.click();
           return { index: step.index };
         }
@@ -280,22 +280,22 @@ function browserDownload({ source, start, referer, directory, space, report, con
       if (finished || active) return;
       if (result.handoff && handoff(result.handoff)) return;
       if (Number.isInteger(result.index)) {
-        verifying = false;
         completedSteps.add(result.index);
-        setStatus(connection);
-      } else if (result.verification && !state.startsWith('Waiting for host verification')) {
-        if (!start.interactive) return stop('Host verification is required. Select this mirror to continue.');
-        verifying = true;
-        if (start.interactive) {
-          win.show();
-          win.focus();
+        const follow = candidates.find(step => step.index === result.index)?.follow;
+        if (follow) {
+          const target = address(result.follow);
+          if (!target || target.hostname !== follow.host || target.pathname !== follow.path || !allowed(target.href)) {
+            return stop('The download route changed.');
+          }
+          void contents.loadURL(target.href, { httpReferrer: url.href }).catch(() => {});
         }
-        startDeadline();
-        setStatus('Waiting for host verification…', true);
+        setStatus(connection);
+      } else if (result.verification) {
+        stop(mirror + ' requires verification. Try another mirror.');
       } else if (result.cooldown !== undefined) {
         setStatus('Waiting for download cooldown on ' + mirror +
           (result.cooldown === null ? '…' : ' (' + result.cooldown + 's)…'));
-      }
+      } else waitStatus();
     } catch { /* A navigation can replace the document before the timer checks it. */ }
     finally { inspecting = false; }
   }, 600);
@@ -313,7 +313,6 @@ function browserDownload({ source, start, referer, directory, space, report, con
         startDeadline();
       } else startDeadline();
     });
-    win.on('close', event => { if (!finished && verifying) { event.preventDefault(); win.hide(); } });
     win.once('closed', () => stop('The background download closed before completion.'));
     setStatus(connection);
     if (handoff(start.url)) return;

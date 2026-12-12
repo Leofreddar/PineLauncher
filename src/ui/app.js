@@ -312,20 +312,25 @@ function transferPrimary(item) {
 
 function transferActions(item, history = false) {
   const primary = transferPrimary(item);
-  if (item.canCancel) return primary + iconButton('Cancel download', 'stop', 'download-cancel', item.game.id);
+  if (item.canCancel) {
+    const queue = history && ['connecting', 'downloading'].includes(item.phase) &&
+      state.downloads.some(other => other !== item && isCurrent(other) && !other.paused) ?
+      iconButton('Move to queue', 'down', 'download-requeue', item.game.id) : '';
+    return primary + queue + iconButton('Cancel download', 'stop', 'download-cancel', item.game.id);
+  }
   if (history && item.canUninstall) return primary + iconButton('Uninstall', 'eject', 'library-uninstall', item.game.id);
   if (history && item.canClear) return primary + iconButton('Clear from downloads', 'close', 'download-clear', item.game.id);
   return primary;
 }
 
-function transferRow(item) {
+function transferRow(item, queued = false) {
   const { game } = item;
   const installed = hasLibraryInstall(item);
   const destination = installed || game.page;
   const link = destination ? '<button class="transfer-link" data-action="' + (installed ? 'download-open' : 'detail') +
     '" data-id="' + escape(game.id) + '">' :
     '<div class="transfer-link">';
-  return '<article class="transfer-card">' +
+  return '<article class="transfer-card"' + (queued ? ' draggable="true" data-download-queue="' + escape(game.id) + '"' : '') + '>' +
     link + tileIcon(game) +
     '<span class="transfer-summary"><span class="name">' + escape(game.title) + '</span>' +
     '<small>' + escape(game.provider || '') + (item.update ? ' · Update' : '') + '</small>' +
@@ -334,8 +339,10 @@ function transferRow(item) {
 }
 
 function libraryDownload() {
-  const items = state.downloads.filter(isCurrent);
-  const visible = items.length ? items : state.downloads.slice(0, 1);
+  const active = state.downloads.find(item => isCurrent(item) && !item.paused && item.phase !== 'queued');
+  const finished = state.downloads.filter(item => item.phase === 'done')
+    .sort((a, b) => (b.finishedAt ?? b.at) - (a.finishedAt ?? a.at))[0];
+  const visible = [active || (!state.downloads.some(isCurrent) && finished)].filter(Boolean);
   return visible.length ? '<section class="library-download" aria-label="Downloads"><div class="downloads-heading">' +
     '<h2>Downloads</h2><button class="text-button" data-action="downloads">View all' + icon('chevron', 15) + '</button></div>' +
     '<div class="download-list">' + visible.map(transferRow).join('') + '</div></section>' : '';
@@ -344,12 +351,13 @@ function libraryDownload() {
 function downloadsPage() {
   const items = state.downloads.filter(item => !state.query ||
     (item.game.title + ' ' + item.game.provider).toLowerCase().includes(state.query.toLowerCase()));
-  const current = items.filter(isCurrent);
+  const current = items.filter(item => isCurrent(item) && item.phase !== 'queued');
+  const queued = items.filter(item => item.phase === 'queued').sort((a, b) => (a.queueOrder ?? a.at) - (b.queueOrder ?? b.at));
   const recent = items.filter(item => !isCurrent(item));
-  const group = (title, records) => records.length ? '<section class="downloads-group"><h2>' + title + '</h2>' +
-    '<div class="download-list">' + records.map(transferRow).join('') + '</div></section>' : '';
+  const group = (title, records, drag = false) => records.length ? '<section class="downloads-group"><h2>' + title + '</h2>' +
+    '<div class="download-list">' + records.map(item => transferRow(item, drag)).join('') + '</div></section>' : '';
   return header('', button('Install location', 'folder', 'install-location', 'ghost')) +
-    (items.length ? group('Current', current) + group('Recent', recent) :
+    (items.length ? group('Current', current) + group('Queue', queued, true) + group('Recent', recent) :
     empty(state.query ? 'No matching downloads' : 'No downloads yet', 'download'));
 }
 
@@ -412,13 +420,16 @@ function details(game) {
   const mirrors = canDownload && !linked && !restorable && game.mirrors?.length && (!transfer ||
     (['failed', 'cancelled'].includes(transfer.phase) && !transfer.setup && !transfer.extracted)) ?
     button('Mirrors', 'external', 'select-mirror', 'ghost', game.id) : '';
+  const queue = canDownload && !linked && !restorable && state.downloads.some(isCurrent) &&
+    (!transfer || ['failed', 'cancelled'].includes(transfer.phase) && !transfer.archiveReceived) ?
+    button('Add to queue', 'download', 'queue-download', 'ghost', game.id) : '';
   const editor = local || saved && transfer?.canUninstall ? '<button class="button ghost icon-button" data-action="library-edit" data-id="' + escape(game.id) +
     '" aria-label="Game options" title="Game options">' + icon('more', 18) + '</button>' : '';
   const activity = transfer ? '<div class="feedback' + (transfer.phase === 'failed' ? '' : ' ok') +
     '" data-transfer="' + escape(transfer.game.id) + '" data-detailed="true">' + transferProgress(transfer, true) + '</div>' : '';
   return '<div class="detail-content">' + (provider ? '<p class="detail-provider">' + escape(provider) + '</p>' : '') +
     '<div class="detail-lead">' + tileIcon(game) + '<h1>' + escape(game.title) + '</h1></div><div class="detail-actions">' +
-    (local ? actions + editor + downloadAction : downloadAction + mirrors + actions + editor) +
+    (local ? actions + editor + downloadAction : downloadAction + queue + mirrors + actions + editor) +
     button('Share', 'share', 'share', 'ghost', game.id) +
     (!local ? '<button class="text-button" data-action="store" data-id="' + escape(game.id) + '">Source' + icon('external', 13) + '</button>' : '') +
     '</div>' + info + activity +
@@ -498,6 +509,10 @@ function startBrowse(retry = false) {
 }
 
 function go(tab) {
+  if (tab === 'settings') {
+    if (state.tab === 'settings') tab = state.settingsReturn || 'library';
+    else state.settingsReturn = state.tab;
+  }
   if (state.tab === tab && state.view === 'tab' && !state.query && main.firstElementChild) {
     main.scrollTop = 0;
     return;
@@ -820,7 +835,7 @@ function showGameEditor(id) {
 }
 
 modal.addEventListener('click', event => {
-  if (event.target !== modal || !modal.querySelector('.game-edit-actions')) return;
+  if (event.target !== modal || !modal.querySelector('.game-edit-actions, #mirror-form')) return;
   const box = modal.getBoundingClientRect();
   if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) modal.close();
 });
@@ -832,12 +847,12 @@ function note(text, error = false) {
   element.textContent = text;
 }
 
-async function play(id, permission) {
+async function play(id, permission, confirmed) {
   state.launches.set(id, (state.launches.get(id) || 0) + 1);
   state.feedback = null;
   renderPage(false);
   try {
-    await invoke('play', id, permission);
+    await invoke('play', id, permission, confirmed);
   } catch (error) {
     state.feedback = { id, text: error.message };
     if (state.view !== 'detail' || state.id !== id) announce(error.message, true);
@@ -909,22 +924,27 @@ async function action(name, id, control) {
     case 'select-mirror': {
       const game = find(id);
       if (!game?.mirrors?.length) return;
-      modal.innerHTML = '<h2 id="modal-heading">Download mirrors</h2><form id="mirror-form" class="browse-filter-form" data-id="' + escape(id) + '">' +
+      modal.innerHTML = '<button class="modal-close" data-action="close" aria-label="Close dialog">' + icon('close') +
+        '</button><h2 id="modal-heading">Download mirrors</h2><form id="mirror-form" class="browse-filter-form" data-id="' + escape(id) + '">' +
         '<label>Mirror<select name="mirror">' + game.mirrors.map(mirror => '<option>' + escape(mirror) + '</option>').join('') + '</select></label>' +
         '<p id="torrent-note" class="launch-note" hidden>Torrent peers can see your IP address. Upload speed is limited during the transfer, and seeding stops when it finishes.</p>' +
-        '<div class="modal-note" role="status" hidden></div><button class="button primary-button" type="submit">Use mirror</button></form>';
+        '<div class="modal-note" role="status" hidden></div><div class="transfer-actions">' +
+        '<button class="button primary-button" type="submit">Use mirror</button>' +
+        (state.downloads.some(isCurrent) ? '<button class="button ghost" type="submit" value="queue">Add to queue</button>' : '') + '</div></form>';
       modal.querySelector('[name=mirror]').addEventListener('change', event => {
         modal.querySelector('#torrent-note').hidden = event.target.value !== 'Torrent';
       });
       modal.showModal();
       return;
     }
-    case 'download':
+    case 'download': case 'queue-download': {
+      const afterCurrent = name === 'queue-download';
       if (!state.installLocation?.folder) {
-        state.pendingDownload = { id, mirror: '' };
+        state.pendingDownload = { id, mirror: '', afterCurrent };
         return showInstallLocation();
       }
-      return invoke('download', id);
+      return invoke('download', id, '', afterCurrent);
+    }
     case 'install-location': state.pendingDownload = null; return showInstallLocation();
     case 'install-choose': case 'install-default': {
       note('Checking folder access…');
@@ -937,11 +957,12 @@ async function action(name, id, control) {
       const pending = state.pendingDownload;
       state.pendingDownload = null;
       modal.close();
-      if (pending) await invoke('download', pending.id, pending.mirror);
+      if (pending) await invoke('download', pending.id, pending.mirror, pending.afterCurrent);
       return;
     }
     case 'download-setup': return invoke('downloadSetup', id);
     case 'download-cancel': return invoke('downloadCancel', id);
+    case 'download-requeue': return invoke('downloadRequeue', id);
     case 'download-clear': return invoke('downloadClear', id);
     case 'download-pause': case 'download-resume': return invoke('downloadPause', id, name === 'download-pause');
     case 'download-target': case 'download-install': return invoke('downloadInstall', id, name === 'download-target');
@@ -974,13 +995,24 @@ async function action(name, id, control) {
     case 'library-relocate':
       if (await invoke('libraryRelocate', id)) { await refresh(); modal.close(); renderPage(false); }
       return;
-    case 'library-remove': case 'library-uninstall':
-      if (await invoke(name === 'library-uninstall' ? 'libraryUninstall' : 'libraryRemove', id)) {
+    case 'library-uninstall': {
+      const game = find(id) || state.downloads.find(item => item.game.id === id)?.game;
+      if (!game) return;
+      modal.close();
+      approvalRequest = { type: 'uninstall', id };
+      return drawApproval('Uninstall ' + game.title + '?', 'Game files move to the Recycle Bin. Saved progress stays in PineLauncher.',
+        button('Cancel', '', 'approval-dismiss', 'ghost') + button('Uninstall', 'eject', 'uninstall-confirm', 'primary-button'));
+    }
+    case 'library-remove': case 'uninstall-confirm': {
+      const target = name === 'library-remove' ? id : approvalRequest?.type === 'uninstall' && approvalRequest.id;
+      if (target && await invoke(name === 'library-remove' ? 'libraryRemove' : 'libraryUninstall', target, true)) {
+        approval.close();
         await refresh(); modal.close();
-        if (state.view === 'detail' && state.id === id) go('library');
+        if (state.view === 'detail' && state.id === target) go('library');
         else renderPage(false);
       }
       return;
+    }
     case 'library-icon': case 'library-screenshots':
       if (await invoke('libraryImages', id, name === 'library-icon' ? 'icon' : 'screenshots')) {
         await refresh(); renderPage(false);
@@ -994,7 +1026,17 @@ async function action(name, id, control) {
     case 'import': return showImport();
     case 'close': state.pendingDownload = null; return modal.close();
     case 'play': return play(id);
-    case 'play-clipboard': modal.close(); return play(id, 'clipboard-write');
+    case 'play-clipboard':
+      modal.close();
+      approvalRequest = { type: 'clipboard', id };
+      return drawApproval('Allow clipboard writes?', (find(id)?.title || 'This game') + ' can replace clipboard contents during this session.',
+        button('Cancel', '', 'approval-dismiss', 'ghost') + button('Allow and play', 'play', 'clipboard-confirm', 'primary-button'));
+    case 'clipboard-confirm': {
+      const request = approvalRequest;
+      if (request?.type !== 'clipboard') return;
+      approval.close();
+      return play(request.id, 'clipboard-write', true);
+    }
     case 'stop': return invoke('stop', id);
     case 'approval-dismiss': return approval.close();
     case 'external-allow':
@@ -1090,11 +1132,12 @@ document.addEventListener('submit', async event => {
   try {
     if (form.id === 'mirror-form') {
       const mirror = new FormData(form).get('mirror');
+      const afterCurrent = event.submitter?.value === 'queue';
       if (!state.installLocation?.folder) {
-        state.pendingDownload = { id: form.dataset.id, mirror };
+        state.pendingDownload = { id: form.dataset.id, mirror, afterCurrent };
         return showInstallLocation();
       }
-      await invoke('download', form.dataset.id, mirror);
+      await invoke('download', form.dataset.id, mirror, afterCurrent);
       modal.close();
       return;
     }
@@ -1213,7 +1256,7 @@ window.pine.onStorageLimit(status => {
   else showStorage(status);
 });
 function transferLayout(items) {
-  return JSON.stringify(items.map(item => [item.game.id, item.phase, item.setup, item.paused, item.canPause, item.inLibrary, item.needsVerification]));
+  return JSON.stringify(items.map(item => [item.game.id, item.phase, item.setup, item.paused, item.canPause, item.inLibrary, item.needsVerification, item.queueOrder]));
 }
 let displayedTransfers = '';
 window.pine.onDownloads(records => {
@@ -1310,6 +1353,14 @@ document.addEventListener('pointerout', event => {
   clearTimeout(tipTimer); tooltip.hidden = true;
 });
 document.addEventListener('dragstart', event => {
+  const transfer = event.target.closest('[data-download-queue]');
+  if (transfer) {
+    dragSource = transfer;
+    transfer.classList.add('drag-source');
+    event.dataTransfer.setData('application/x-pinelauncher-transfer', transfer.dataset.downloadQueue);
+    event.dataTransfer.effectAllowed = 'move';
+    return;
+  }
   const target = event.target.closest('.library-card[draggable=true]');
   if (target) {
     dragSource = target;
@@ -1343,8 +1394,23 @@ function clearDrag() {
   dragTarget = null;
   dragSource = null;
 }
+function markQueueDrop(target, y) {
+  dragTarget?.classList.remove('drop-before', 'drop-after');
+  dragTarget = target;
+  const box = target.getBoundingClientRect();
+  const after = y > box.top + box.height / 2;
+  if (target !== dragSource) target.classList.add(after ? 'drop-after' : 'drop-before');
+  return after;
+}
 document.addEventListener('dragend', clearDrag);
 document.addEventListener('dragover', event => {
+  const transfer = event.target.closest('[data-download-queue]');
+  if (transfer && event.dataTransfer.types.includes('application/x-pinelauncher-transfer')) {
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'move';
+    markQueueDrop(transfer, event.clientY);
+    return;
+  }
   if (event.target.closest('.library-group') && event.dataTransfer.types.includes('application/x-pinelauncher-game')) {
     event.preventDefault();
     event.dataTransfer.dropEffect = 'move';
@@ -1352,6 +1418,16 @@ document.addEventListener('dragover', event => {
   }
 });
 document.addEventListener('drop', async event => {
+  const transfer = event.target.closest('[data-download-queue]');
+  const queuedId = event.dataTransfer.getData('application/x-pinelauncher-transfer');
+  if (transfer && queuedId) {
+    event.preventDefault();
+    const after = markQueueDrop(transfer, event.clientY);
+    clearDrag();
+    try { await invoke('downloadMove', queuedId, transfer.dataset.downloadQueue, after); }
+    catch (error) { announce(error.message, true); }
+    return;
+  }
   const target = event.target.closest('.library-group');
   const id = event.dataTransfer.getData('application/x-pinelauncher-game');
   if (!target || !id) return;

@@ -51,7 +51,7 @@ class DownloadManager {
   #records = new Map();
   #ready = new Map();
   #waiting = [];
-  #lanes = new Set();
+  #lanes = new Map();
   #writing = Promise.resolve();
   #dismissed = new Set();
   #sleeping = false;
@@ -91,7 +91,7 @@ class DownloadManager {
   }
 
   restore(resolve) {
-    for (const record of [...this.#records.values()].sort((a, b) => a.at - b.at)) {
+    for (const record of [...this.#records.values()].sort((a, b) => (a.queueOrder ?? a.at) - (b.queueOrder ?? b.at))) {
       if (record.phase !== 'queued' || record.control) continue;
       const source = resolve(record.game, record.providerId);
       if (!source) {
@@ -110,7 +110,7 @@ class DownloadManager {
     this.#sleeping = sleeping;
     for (const record of this.#records.values()) {
       if (sleeping && ['connecting', 'downloading'].includes(record.phase)) record.restartOnWake = true;
-      record.control?.setPaused(sleeping || Boolean(record.paused));
+      record.control?.setPaused(sleeping || Boolean(record.paused || this.#waiting.some(task => task.parked && task.record === record)));
     }
     this.#changed();
     this.#schedule();
@@ -189,7 +189,7 @@ class DownloadManager {
     this.#changed();
   }
 
-  enqueue(game, source) {
+  enqueue(game, source, afterCurrent = false) {
     const prior = this.#records.get(game.id);
     if (this.#uninstalling.has(game.id)) throw new Error('Wait for uninstall to finish.');
     if (prior && (activePhases.has(prior.phase) || prior.setup || prior.phase === 'choose-target' ||
@@ -198,7 +198,8 @@ class DownloadManager {
     const record = {
       game: { id: game.id, title: game.title, page: game.page, cover: game.cover, origin: 'web',
         provider: source.displayName, downloadSize: game.downloadSize, release: game.release, mirror: game.mirror },
-      providerId: source.id, session, phase: 'queued', at: Date.now(), paused: false,
+      providerId: source.id, session, phase: 'queued', at: Date.now(), paused: false, afterCurrent,
+      queueOrder: this.#waiting.reduce((last, item) => Math.max(last, (item.record.queueOrder ?? item.record.at) + 1), Date.now()),
       update: game.update === true || Boolean(prior?.installedSession), installedSession: prior?.installedSession,
       previousRelease: game.previousRelease,
       control: new DownloadControl()
@@ -210,11 +211,43 @@ class DownloadManager {
     return this.snapshot();
   }
 
+  move(id, anchor, after) {
+    if (id === anchor) return this.snapshot();
+    const task = this.#waiting.find(item => item.record.game.id === id);
+    const target = this.#waiting.find(item => item.record.game.id === anchor);
+    if (!task || !target) throw new Error('Only queued downloads can be reordered.');
+    this.#waiting.splice(this.#waiting.indexOf(task), 1);
+    this.#waiting.splice(this.#waiting.indexOf(target) + Number(after === true), 0, task);
+    const now = Date.now();
+    this.#waiting.forEach(({ record }, index) => { record.queueOrder = now + index; });
+    this.#changed();
+    this.#schedule();
+    return this.snapshot();
+  }
+
+  requeue(id) {
+    const record = this.record(id);
+    const task = this.#lanes.get(record?.session);
+    if (!task || !['connecting', 'downloading'].includes(record.phase)) throw new Error('This transfer cannot move to the queue right now.');
+    if (this.#lanes.size < 2 && !this.#waiting.some(item => !item.record.paused)) return this.snapshot();
+    task.parked = true;
+    record.afterCurrent = true;
+    record.paused = false;
+    record.queueOrder = this.#waiting.reduce((last, item) => Math.max(last, (item.record.queueOrder ?? item.record.at) + 1), Date.now());
+    record.control.setPaused(true);
+    this.#lanes.delete(record.session);
+    this.#waiting.push(task);
+    this.#transition(record, 'queued');
+    this.#schedule();
+    return this.snapshot();
+  }
+
   setPaused(id, paused) {
     const record = this.#records.get(id);
     if (!record?.control || !pausablePhases.has(record.phase)) throw new Error('This download cannot be paused at its current step.');
     record.paused = paused;
-    record.control.setPaused(paused || this.#sleeping);
+    const parked = this.#waiting.some(task => task.parked && task.record === record);
+    record.control.setPaused(paused || this.#sleeping || parked);
     this.#changed();
     this.#schedule();
     return this.snapshot();
@@ -225,7 +258,7 @@ class DownloadManager {
     if (!record?.control || !cancellablePhases.has(record.phase)) throw new Error('This download can no longer be cancelled.');
     const index = this.#waiting.findIndex(task => task.record === record);
     record.control.cancel();
-    if (index >= 0) {
+    if (index >= 0 && !this.#waiting[index].parked) {
       this.#waiting.splice(index, 1);
       record.control = undefined;
       record.paused = false;
@@ -281,10 +314,21 @@ class DownloadManager {
   #schedule() {
     if (this.#sleeping) return;
     for (const task of [...this.#waiting]) {
-      if (task.record.paused || this.#lanes.has(task.source.id)) continue;
+      if (this.#lanes.size >= 4) break;
+      if (task.record.phase !== 'queued' || task.record.paused || task.record.afterCurrent && this.#lanes.size) continue;
+      const mirror = task.record.game.mirror;
+      const siblings = [...this.#lanes.values()].filter(active => active.source.id === task.source.id);
+      if (siblings.some(active => !mirror || !active.record.game.mirror)) continue;
+      const sameMirror = siblings.filter(active => active.record.game.mirror.toLowerCase() === mirror?.toLowerCase()).length;
+      const capacity = task.source.simultaneousMirrors?.includes(mirror) ? 2 : 1;
+      if (sameMirror >= capacity) continue;
       this.#waiting.splice(this.#waiting.indexOf(task), 1);
-      this.#lanes.add(task.source.id);
-      void this.#run(task);
+      this.#lanes.set(task.record.session, task);
+      if (task.parked) {
+        task.parked = false;
+        this.#transition(task.record, 'connecting');
+        task.record.control.setPaused(false);
+      } else void this.#run(task);
     }
   }
 
@@ -306,12 +350,15 @@ class DownloadManager {
     record.setup = undefined;
     record.installedSession = record.session;
     record.localId = localId;
+    record.finishedAt = Date.now();
     this.#ready.set(record.session, record.game);
     this.#transition(record, 'done');
   }
 
   async #finalize(record, chosen) {
     if (!this.installer) return this.#complete(record);
+    const installed = await this.installer.installedId?.(record.session);
+    if (installed) return this.#complete(record, installed);
     this.#transition(record, 'installing');
     const root = await this.queue.requireExtracted(record.session);
     const targets = await this.installer.targets(root, record.game.title);
@@ -354,9 +401,10 @@ class DownloadManager {
     }
   }
 
-  async #run({ record, source }) {
+  async #run(task) {
+    const { record, source } = task;
     this.#transition(record, 'connecting');
-    const game = { ...record.game, session: record.session, previousRelease: record.previousRelease };
+    const game = { ...record.game, session: record.session, previousRelease: record.previousRelease, update: record.update };
     const estimate = new DownloadEstimate();
     const stopListening = record.control.listen(() => {
       estimate.reset();
@@ -368,8 +416,10 @@ class DownloadManager {
     try {
       await this.flush();
       record.control.signal.throwIfAborted();
+      const installed = await this.installer?.installedId?.(record.session);
+      if (installed) return this.#complete(record, installed);
       const output = await this.queue.download(game, source, record.control, (event) => {
-        if (record.control.signal.aborted) return;
+        if (record.control.signal.aborted || task.parked) return;
         const phase = event.phase || (event.message ? 'connecting' : 'downloading');
         if (phase === 'checking') {
           record.archiveReceived = true;
@@ -414,12 +464,16 @@ class DownloadManager {
     } finally {
       stopListening();
       delete record.restartOnWake;
+      if (task.parked) {
+        const index = this.#waiting.indexOf(task);
+        if (index >= 0) this.#waiting.splice(index, 1);
+      }
       if (record.phase === 'queued') this.#waiting.push({ record, source });
       else {
         record.control = undefined;
         record.paused = false;
       }
-      this.#lanes.delete(source.id);
+      this.#lanes.delete(record.session);
       this.#schedule();
     }
   }

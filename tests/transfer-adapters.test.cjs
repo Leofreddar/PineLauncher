@@ -7,6 +7,7 @@ const { Readable } = require('node:stream');
 const { megaLink, downloadMega } = require('../src/main/mega-download.cjs');
 const { torrentLink, downloadTorrent } = require('../src/main/torrent-download.cjs');
 const { buildSources } = require('../src/main/sources/index.cjs');
+const { httpAddress } = require('../src/main/sources/resolver.cjs');
 const settings = require('../sources.json');
 
 test('MEGA normalizes escaped public keys, validates the file, and reuses a complete verified archive', async t => {
@@ -40,6 +41,13 @@ test('IGG exposes a distinct torrent choice and rejects malformed magnet targets
   assert.equal(torrentLink('magnet:?xt=invalid'), '');
   assert.equal(torrentLink('https://example.test/fixture.torrent'), '');
   const magnet = 'magnet:?xt=urn:btih:' + 'a'.repeat(40);
+  const portal = 'https://magnet.urlbluemedia.shop/url-generator.php?url=' + 'a'.repeat(3900);
+  assert.equal(httpAddress(portal, 'https://igg-games.com/'), null);
+  assert.equal(httpAddress(portal, 'https://igg-games.com/', 8192)?.href, portal);
   assert.equal(torrentLink(magnet), magnet);
+  const tracker = encodeURIComponent('udp://tracker.example.org:80/announce');
+  assert.equal(torrentLink(magnet + '&tr=' + tracker + '&tr=http://127.0.0.1&ws=https://example.org/run'),
+    magnet + '&tr=' + tracker);
+  assert.equal(torrentLink(magnet + '&xt=urn:btih:' + 'b'.repeat(40)), '');
   await assert.rejects(downloadTorrent(null, magnet, {}), /complete Windows build/);
 });

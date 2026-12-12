@@ -56,7 +56,7 @@ async function resumeBrowserTransfer(input, checkpoint) {
   const [last] = resume.urlChain.slice(-1);
   const site = new URL(source.config.baseUrl);
   const trusted = value => {
-    const url = httpAddress(value, site);
+    const url = httpAddress(value, site, 8192);
     return url && (url.origin === site.origin || source.config.hosts.includes(url.hostname) ||
       (source.config.archiveHosts || []).includes(url.hostname) ||
       (source.config.archiveDomains || []).some(domain => url.hostname.endsWith('.' + domain)));

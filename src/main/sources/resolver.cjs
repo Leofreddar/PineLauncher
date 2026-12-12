@@ -41,8 +41,8 @@ function openGraphImage(html) {
   }
   return '';
 }
-function httpAddress(value, base) {
-  if (typeof value !== 'string' || value.length > 2000) return null;
+function httpAddress(value, base, maxLength = 2000) {
+  if (typeof value !== 'string' || value.length > maxLength) return null;
   try {
     const url = new URL(value, base);
     if (url.username || url.password) return null;
@@ -221,6 +221,8 @@ function source(config, declarations, fetcher = fetch) {
     browserOffers,
     browserStart: (html, page) => config.browserFallback ? browserOffers(html, page)[0]?.[0] : null,
     browserSteps: declarations.browserSteps || [],
+    torrentPages: declarations.torrentPages,
+    simultaneousMirrors: declarations.simultaneousMirrors || [],
     browserFrames: config.browserFrames || [],
     extractPartsAsync: (html, page, directOnly = false, signal) =>
       resolveParts(html, page, config, directOnly ? [] : declarations.hops, fetcher, signal),

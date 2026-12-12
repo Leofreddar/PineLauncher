@@ -20,6 +20,67 @@ async function until(check) {
   assert.fail('Timed out waiting for download state');
 }
 
+test('mirror capacity is limited and queued games start in the order selected by the user', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pine-mirror-queue-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const source = { id: 'igg', displayName: 'IGG', simultaneousMirrors: ['GoFile'] };
+  const entries = Array.from('abcdef', (digit, index) => ({ id: 'web-' + digit.repeat(64), title: digit,
+    page: 'https://example.test/' + digit, mirror: index < 3 ? 'GoFile' : 'Bowfile' }));
+  const gates = new Map(entries.map(game => [game.id, pending()]));
+  const started = [];
+  const manager = new DownloadManager(path.join(root, 'downloads.json'), {
+    async download(game) { started.push(game.title); await gates.get(game.id).promise; return root; },
+    async findSetup() { return null; },
+    async prepare() {}
+  });
+  entries.forEach((game, index) => manager.enqueue(game, source, index > 3));
+  await until(() => started.length === 3);
+  assert.deepEqual(started, ['a', 'b', 'd']);
+  manager.move(entries[5].id, entries[4].id, false);
+  for (const index of [0, 1, 2, 3]) gates.get(entries[index].id).resolve();
+  await until(() => started.length === 5);
+  assert.deepEqual(started.slice(3), ['c', 'f']);
+  gates.get(entries[5].id).resolve();
+  await until(() => started.length === 6);
+  assert.equal(started.at(-1), 'e');
+  gates.get(entries[4].id).resolve();
+  await until(() => manager.snapshot().every(record => record.phase === 'done'));
+  await manager.flush();
+});
+
+test('moving an active transfer to the queue pauses it and reuses the same transfer on resume', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pine-parked-transfer-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const game = digit => ({ id: 'web-' + digit.repeat(64), title: digit, page: 'https://example.test/' + digit });
+  const one = game('a'), two = game('b');
+  const gates = new Map([[one.id, pending()], [two.id, pending()]]);
+  const started = [];
+  const manager = new DownloadManager(path.join(root, 'downloads.json'), {
+    async download(item, _source, control, report) {
+      started.push(item.id);
+      report({ bytes: 42, overallBytes: 42, overallTotal: 100 });
+      await gates.get(item.id).promise;
+      await control.wait();
+      return root;
+    },
+    async findSetup() { return null; },
+    async prepare() {}
+  });
+  manager.enqueue(one, { id: 'a', displayName: 'First' });
+  manager.enqueue(two, { id: 'b', displayName: 'Second' });
+  await until(() => started.length === 2);
+  manager.requeue(one.id);
+  assert.equal(manager.record(one.id).phase, 'queued');
+  assert.equal(manager.record(one.id).control.paused, true);
+  gates.get(two.id).resolve();
+  await until(() => manager.record(one.id).phase === 'connecting');
+  assert.equal(manager.record(one.id).control.paused, false);
+  assert.deepEqual(started, [one.id, two.id]);
+  gates.get(one.id).resolve();
+  await until(() => manager.record(one.id).phase === 'done');
+  await manager.flush();
+});
+
 test('one provider holds its lane while paused and other providers continue', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pine-lanes-'));
   t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));

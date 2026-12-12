@@ -130,9 +130,16 @@ class Installer {
     await this.library.remove(game.id, game.root);
   }
 
+  async installedId(session) {
+    const game = this.library.findInstall(session);
+    if (!game || !(await fs.lstat(game.target).catch(() => null))?.isFile()) return null;
+    await this.sandbox.verifyFolder(game.root);
+    return game.id;
+  }
+
   async install(game, root, candidate) {
-    const prior = this.library.findInstall(game.session);
-    if (prior && (await fs.lstat(prior.target).catch(() => null))?.isFile()) return prior.id;
+    const existing = await this.installedId(game.session);
+    if (existing) return existing;
     const destination = await this.location.require();
     if (inside(root, destination) || inside(destination, root)) throw new Error('Choose an install location separate from the downloads folder.');
     const name = game.title.replace(/[^\p{L}\p{N} _-]/gu, '').trim().slice(0, 40) || 'Game';

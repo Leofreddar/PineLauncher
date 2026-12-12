@@ -1,7 +1,7 @@
 {
   "name": "pinelauncher",
   "productName": "PineLauncher",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "description": "A Windows game library with AppContainer isolation.",
   "main": "src/main/app.cjs",
