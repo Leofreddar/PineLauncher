@@ -1,0 +1,169 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Text.RegularExpressions;
+
+internal sealed class GameStorage
+{
+    const long Reserve = 512L * 1024 * 1024;
+    const int MaxEntries = 200000;
+    internal const int LimitExit = 247;
+    internal const int DiskExit = 248;
+    static readonly Regex UnsafeName = new Regex(@"[\x00-\x1f<>:""/|?*]|[. ]$|^(CON|PRN|AUX|NUL|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3])(\s*\.|$)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    static readonly HashSet<string> Programs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+        ".exe", ".dll", ".com", ".bat", ".cmd", ".ps1", ".sys", ".scr", ".cpl", ".msi", ".ocx", ".iso", ".cue"
+    };
+
+    sealed class Item {
+        internal string Path, Relative;
+        internal long Length, Modified, Created;
+    }
+
+    readonly string game, scratch, log, capture, previous;
+    readonly long limit;
+    readonly bool retain;
+    readonly DriveInfo drive;
+    readonly Dictionary<string, Item> original = new Dictionary<string, Item>(StringComparer.OrdinalIgnoreCase);
+    readonly Stopwatch clock = Stopwatch.StartNew();
+    long lastCheck = -750;
+    string packages, package;
+
+    internal GameStorage(string root, string previous, long limit, bool retain) {
+        this.previous = previous;
+        this.limit = limit;
+        this.retain = retain;
+        game = Path.Combine(root, "game");
+        scratch = Path.Combine(root, "scratch");
+        log = Path.Combine(root, "game-output.log");
+        capture = Path.Combine(root, "captured-storage");
+        drive = new DriveInfo(Path.GetPathRoot(root));
+    }
+
+    internal string Log { get { return log; } }
+
+    static string Extended(string path) { return @"\\?\" + path; }
+
+    static IEnumerable<Item> Files(string folder, bool running) {
+        var pending = new Stack<Tuple<string, string>>();
+        pending.Push(Tuple.Create(Extended(folder), ""));
+        int count = 0;
+        while (pending.Count != 0) {
+            var pair = pending.Pop();
+            FileSystemInfo[] entries;
+            try { entries = new DirectoryInfo(pair.Item1).GetFileSystemInfos(); }
+            catch (DirectoryNotFoundException) { if (running) continue; throw; }
+            foreach (var entry in entries) {
+                if (++count > MaxEntries) throw new InvalidOperationException("The game workspace contains too many files.");
+                if (UnsafeName.IsMatch(entry.Name) ||
+                    (entry.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Offline | FileAttributes.Encrypted | FileAttributes.Device)) != 0)
+                    throw new InvalidOperationException("The workspace contains a link, offline, special or encrypted file.");
+                string relative = Path.Combine(pair.Item2, entry.Name);
+                var directory = entry as DirectoryInfo;
+                if (directory != null) {
+                    pending.Push(Tuple.Create(entry.FullName, relative));
+                    continue;
+                }
+                long? length = null;
+                try { length = ((FileInfo)entry).Length; }
+                catch (FileNotFoundException) { if (!running) throw; }
+                catch (DirectoryNotFoundException) { if (!running) throw; }
+                if (length.HasValue)
+                    yield return new Item { Path = entry.FullName, Relative = relative, Length = length.Value,
+                        Modified = entry.LastWriteTimeUtc.Ticks, Created = entry.CreationTimeUtc.Ticks };
+            }
+        }
+    }
+
+    static void Copy(Item input, string target, byte[] buffer, bool replace) {
+        string destination = Extended(target);
+        Directory.CreateDirectory(Path.GetDirectoryName(destination));
+        using (var reader = new FileStream(input.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan))
+        using (var writer = new FileStream(destination, replace ? FileMode.Create : FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536)) {
+            int read;
+            while ((read = reader.Read(buffer, 0, buffer.Length)) != 0) writer.Write(buffer, 0, read);
+        }
+    }
+
+    static void Restore(string source, string destination, byte[] buffer, bool changes) {
+        if (!Directory.Exists(source)) return;
+        foreach (var file in Files(source, false)) {
+            if (changes && Programs.Contains(Path.GetExtension(file.Relative))) continue;
+            Copy(file, Path.Combine(destination, file.Relative), buffer, changes);
+        }
+    }
+
+    internal void Prepare(string profile) {
+        foreach (var file in Files(game, false)) original.Add(file.Relative, file);
+        packages = Path.Combine("AppData", "Local", "Packages");
+        package = Path.Combine(packages, profile.ToLowerInvariant());
+        Directory.CreateDirectory(scratch);
+        if (previous == "-") return;
+        var buffer = new byte[1024 * 1024];
+        string savedProfile = Path.Combine(previous, "profile");
+        if (!Directory.Exists(savedProfile)) {
+            Restore(previous, scratch, buffer, false);
+            MigrateLocalFiles(previous, buffer);
+            return;
+        }
+        Restore(savedProfile, scratch, buffer, false);
+        Restore(Path.Combine(previous, "package"), Path.Combine(scratch, package), buffer, false);
+        if (!File.Exists(Path.Combine(previous, "storage-v2"))) MigrateLocalFiles(savedProfile, buffer);
+        Restore(Path.Combine(previous, "changes"), game, buffer, true);
+    }
+
+    void MigrateLocalFiles(string savedProfile, byte[] buffer) {
+        string local = Path.Combine(savedProfile, "AppData", "Local");
+        if (!Directory.Exists(local)) return;
+        foreach (var file in Files(local, false)) {
+            if (Under(file.Relative, "Packages")) continue;
+            string target = Path.Combine(scratch, package, "AC", file.Relative);
+            if (!File.Exists(Extended(target))) Copy(file, target, buffer, false);
+        }
+    }
+
+    bool Changed(Item file) {
+        Item baseline;
+        return !original.TryGetValue(file.Relative, out baseline) || file.Length != baseline.Length ||
+            file.Modified != baseline.Modified || file.Created != baseline.Created;
+    }
+
+    static bool Under(string relative, string directory) {
+        return relative.StartsWith(directory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal int Check(bool final) {
+        if (!final && clock.ElapsedMilliseconds - lastCheck < 750) return 0;
+        lastCheck = clock.ElapsedMilliseconds;
+        if (drive.AvailableFreeSpace < Reserve) return DiskExit;
+        if (limit == 0) return 0;
+        long used = File.Exists(log) ? new FileInfo(log).Length : 0;
+        foreach (var file in Files(scratch, !final)) used += file.Length;
+        foreach (var file in Files(game, !final)) if (Changed(file)) used += file.Length;
+        if (used <= limit) return 0;
+        Console.WriteLine("STORAGE_LIMIT " + used);
+        return LimitExit;
+    }
+
+    internal void Capture() {
+        if (!retain) return;
+        var buffer = new byte[1024 * 1024];
+        string profile = Path.Combine(capture, "profile");
+        Directory.CreateDirectory(profile);
+        File.WriteAllText(Path.Combine(capture, "storage-v2"), "");
+        foreach (var file in Files(scratch, false)) {
+            if (Under(file.Relative, package)) {
+                string relative = file.Relative.Substring(package.Length + 1);
+                if (!Under(relative, Path.Combine("AC", "Temp")))
+                    Copy(file, Path.Combine(capture, "package", relative), buffer, false);
+            } else if (!Under(file.Relative, packages)) {
+                Copy(file, Path.Combine(profile, file.Relative), buffer, false);
+            }
+        }
+        foreach (var file in Files(game, false)) {
+            if (Changed(file) && !Programs.Contains(Path.GetExtension(file.Relative)))
+                Copy(file, Path.Combine(capture, "changes", file.Relative), buffer, false);
+        }
+    }
+}

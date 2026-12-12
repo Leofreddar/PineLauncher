@@ -1,0 +1,597 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+
+// Windows AppContainer and Job Objects enforce the boundary. The helper supplies no capability SIDs.
+internal static class PineRunner
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct Startup {
+        internal uint Size;
+        internal string Reserved, Desktop, Title;
+        internal uint X, Y, XSize, YSize, XCount, YCount, Fill, Flags;
+        internal ushort Show, ReservedSize;
+        internal IntPtr ReservedPtr, Input, Output, Error, Attributes;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Child { internal IntPtr Process, Thread; internal int Id, ThreadId; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct WindowBounds { internal int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Capabilities { internal IntPtr Sid, Groups; internal uint Count, Reserved; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Inheritance { internal int Size; internal IntPtr Descriptor; [MarshalAs(UnmanagedType.Bool)] internal bool Inherit; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct BasicLimits {
+        internal long PerProcess, PerJob;
+        internal uint Flags;
+        internal IntPtr Minimum, Maximum;
+        internal uint ActiveLimit;
+        internal UIntPtr Affinity;
+        internal uint Priority, Schedule;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct ExtendedLimits {
+        internal BasicLimits Basic;
+        internal ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes;
+        internal UIntPtr ProcessLimit, JobLimit, PeakProcess, PeakJob;
+    }
+
+    [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+    static extern int CreateAppContainerProfile(string name, string label, string description, IntPtr caps, uint count, out IntPtr sid);
+    [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+    static extern int DeleteAppContainerProfile(string name);
+    [DllImport("advapi32.dll")] static extern IntPtr FreeSid(IntPtr sid);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool GetTokenInformation(IntPtr token, int information, IntPtr output, int size, out int used);
+    [DllImport("advapi32.dll")] static extern bool EqualSid(IntPtr first, IntPtr second);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr bytes);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, IntPtr attribute, IntPtr value, IntPtr size, IntPtr previous, IntPtr used);
+    [DllImport("kernel32.dll")] static extern void DeleteProcThreadAttributeList(IntPtr list);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateProcessW(string executable, StringBuilder command, IntPtr processSecurity, IntPtr threadSecurity,
+        bool inherit, uint flags, IntPtr environment, string directory, ref Startup startup, out Child child);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateFileW(string path, uint access, uint share, ref Inheritance security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetInformationJobObject(IntPtr job, int type, IntPtr value, int size);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool QueryInformationJobObject(IntPtr job, int type, IntPtr value, int size, IntPtr returned);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern uint ResumeThread(IntPtr thread);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr handle, uint timeout);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetExitCodeProcess(IntPtr process, out uint exit);
+    [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr process, uint exit);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateJobObject(IntPtr job, uint exit);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DuplicateHandle(IntPtr source, IntPtr handle, IntPtr target, out IntPtr duplicate,
+        uint access, bool inherit, uint options);
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int id);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool inJob);
+    delegate bool WindowVisitor(IntPtr window, IntPtr ignored);
+    [DllImport("user32.dll")] static extern bool EnumWindows(WindowVisitor visitor, IntPtr parameter);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out WindowBounds bounds);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out int id);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out int data, int bytes);
+
+    static void Check(bool success, string operation) {
+        if (success) return;
+        int code = Marshal.GetLastWin32Error();
+        if (code == 623 && operation == "Create suspended sandbox process")
+            throw new Win32Exception(code, "Windows rejected this executable because of a DLL relocation conflict (623). Use a compatible installer or an extracted game executable.");
+        throw new Win32Exception(code, operation + " failed (" + code + ").");
+    }
+    static void Grant(string folder, SecurityIdentifier sid, FileSystemRights rights) {
+        var info = new DirectoryInfo(folder);
+        var acl = info.GetAccessControl();
+        acl.AddAccessRule(new FileSystemAccessRule(sid, rights, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+            PropagationFlags.None, AccessControlType.Allow));
+        info.SetAccessControl(acl);
+    }
+    static string Quote(string value) {
+        var result = new StringBuilder("\"");
+        int slashes = 0;
+        foreach (var character in value) {
+            if (character == '\\') { slashes++; continue; }
+            result.Append('\\', character == '"' ? slashes * 2 + 1 : slashes);
+            result.Append(character);
+            slashes = 0;
+        }
+        return result.Append('\\', slashes * 2).Append('"').ToString();
+    }
+    static void JobSetting<T>(IntPtr job, int type, T value) where T : struct {
+        int bytes = Marshal.SizeOf(typeof(T));
+        var memory = Marshal.AllocHGlobal(bytes);
+        try {
+            Marshal.StructureToPtr(value, memory, false);
+            Check(SetInformationJobObject(job, type, memory, bytes), "Set Windows job restrictions");
+        } finally { Marshal.FreeHGlobal(memory); }
+    }
+    static IntPtr QueryToken(IntPtr token, int field) {
+        int length;
+        GetTokenInformation(token, field, IntPtr.Zero, 0, out length);
+        if (length <= 0) throw new InvalidOperationException("Windows could not verify the process token.");
+        var memory = Marshal.AllocHGlobal(length);
+        if (GetTokenInformation(token, field, memory, length, out length)) return memory;
+        Marshal.FreeHGlobal(memory);
+        throw new InvalidOperationException("Windows could not read the process token.");
+    }
+    static int TokenNumber(IntPtr token, int field) {
+        var memory = QueryToken(token, field);
+        try { return Marshal.ReadInt32(memory); } finally { Marshal.FreeHGlobal(memory); }
+    }
+    static void VerifyToken(IntPtr process, IntPtr expected) {
+        IntPtr token;
+        Check(OpenProcessToken(process, 8, out token), "Read child token");
+        try {
+            // TokenIsAppContainer, TokenCapabilities, and TokenElevation.
+            if (TokenNumber(token, 29) != 1 || TokenNumber(token, 30) != 0 || TokenNumber(token, 20) != 0)
+                throw new InvalidOperationException("AppContainer, zero capabilities, and standard privileges are required.");
+            var container = QueryToken(token, 31);
+            try {
+                if (!EqualSid(expected, Marshal.ReadIntPtr(container))) throw new InvalidOperationException("AppContainer identity mismatch.");
+            } finally { Marshal.FreeHGlobal(container); }
+        } finally { CloseHandle(token); }
+    }
+    static bool ActiveChildren(IntPtr job) {
+        var memory = Marshal.AllocHGlobal(48);
+        try {
+            Check(QueryInformationJobObject(job, 1, memory, 48, IntPtr.Zero), "Read sandbox process tree");
+            return Marshal.ReadInt32(memory, 40) > 0;
+        } finally { Marshal.FreeHGlobal(memory); }
+    }
+
+    static bool ContainsPath(string parent, string child) {
+        parent = parent.TrimEnd(Path.DirectorySeparatorChar);
+        child = child.TrimEnd(Path.DirectorySeparatorChar);
+        return child.Equals(parent, StringComparison.OrdinalIgnoreCase) ||
+            child.StartsWith(parent + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
+
+    static void RequireStandardUser() {
+        if (new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))
+            throw new InvalidOperationException("Start PineLauncher without Administrator privileges.");
+    }
+
+    static DriveInfo LocalNtfs(string directory) {
+        var drive = new DriveInfo(Path.GetPathRoot(directory));
+        if (drive.DriveType != DriveType.Fixed || !drive.IsReady || drive.DriveFormat != "NTFS")
+            throw new InvalidOperationException("Use a fixed local NTFS drive for the game folder and PineLauncher launch copies.");
+        return drive;
+    }
+
+    static void CheckPlainPath(string path) {
+        const FileAttributes blocked = FileAttributes.ReparsePoint | FileAttributes.Offline | FileAttributes.Encrypted;
+        for (var directory = new DirectoryInfo(path); directory != null; directory = directory.Parent) {
+            if ((File.GetAttributes(directory.FullName) & blocked) != 0)
+                throw new InvalidOperationException("The game or launch-copy path contains a junction, cloud placeholder, encrypted file, or symbolic link. Choose a plain local game folder.");
+        }
+    }
+
+    static void Stage(string game, string session) {
+        RequireStandardUser();
+        game = Path.GetFullPath(game).TrimEnd(Path.DirectorySeparatorChar);
+        session = Path.GetFullPath(session).TrimEnd(Path.DirectorySeparatorChar);
+        LocalNtfs(game);
+        var drive = LocalNtfs(session);
+        CheckPlainPath(game);
+        CheckPlainPath(session);
+        string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        if (ContainsPath(game, session) || ContainsPath(session, game) || ContainsPath(game, profile) || ContainsPath(windows, game))
+            throw new InvalidOperationException("Choose the game installation folder itself, away from Windows, your profile root, and the launch-copy folder.");
+        var broad = new List<string>();
+        foreach (string name in new[] { "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "APPDATA", "LOCALAPPDATA" })
+            broad.Add(Environment.GetEnvironmentVariable(name));
+        foreach (string name in new[] { "Desktop", "Documents", "Downloads", "Pictures", "Videos" })
+            broad.Add(Path.Combine(profile, name));
+        if (broad.Exists(path => game.Equals(path, StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("Select a dedicated game folder instead of a folder shared by multiple apps or personal files.");
+
+        CopyTree(game, Path.Combine(session, "game"), drive, 64L * 1024 * 1024 * 1024, 200000, null);
+    }
+
+    static void CopyTree(string source, string destination, DriveInfo drive, long limit, int itemLimit, string skip) {
+        if (ContainsPath(source, destination) || ContainsPath(destination, source) || Directory.Exists(destination))
+            throw new InvalidOperationException("The copy destination must be a new, separate folder.");
+        // Use extended paths for ordinary local NTFS file operations, after validating the roots.
+        source = @"\\?\" + source;
+        destination = @"\\?\" + destination;
+        if (skip != null) skip = @"\\?\" + skip;
+        Directory.CreateDirectory(destination);
+        var pending = new Stack<Tuple<string, string>>();
+        pending.Push(Tuple.Create(source, destination));
+        var unsupportedName = new Regex(@"[\x00-\x1f<>:""/|?*]|[. ]$|^(CON|PRN|AUX|NUL|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3])(\s*\.|$)",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        const FileAttributes blocked = FileAttributes.ReparsePoint | FileAttributes.Offline | FileAttributes.Encrypted | FileAttributes.Device;
+        var buffer = new byte[1024 * 1024];
+        long total = 0;
+        int count = 0;
+        while (pending.Count > 0) {
+            var pair = pending.Pop();
+            foreach (string input in Directory.EnumerateFileSystemEntries(pair.Item1)) {
+                if (skip != null && input.Equals(skip, StringComparison.OrdinalIgnoreCase)) continue;
+                if (++count > itemLimit) throw new InvalidOperationException("The folder contains too many files to copy safely.");
+                string name = Path.GetFileName(input);
+                if (unsupportedName.IsMatch(name)) throw new InvalidOperationException("A game file has an unsupported Windows filename.");
+                var attributes = File.GetAttributes(input);
+                if ((attributes & blocked) != 0)
+                    throw new InvalidOperationException("The game folder contains a link, offline, special or encrypted file. Import a plain local copy.");
+                string output = Path.Combine(pair.Item2, name);
+                if ((attributes & FileAttributes.Directory) != 0) {
+                    Directory.CreateDirectory(output);
+                    pending.Push(Tuple.Create(input, output));
+                    continue;
+                }
+                // Stream only the file contents into a new file, without copying links, ACLs or alternate streams.
+                using (var reader = new FileStream(input, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan)) {
+                    total += reader.Length;
+                    if (total > limit) throw new InvalidOperationException("The folder exceeds the permitted copy size.");
+                    if (drive.AvailableFreeSpace < reader.Length + 2L * 1024 * 1024 * 1024)
+                        throw new InvalidOperationException("Free more space on the launch-copy drive and try again.");
+                    using (var writer = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536)) {
+                        int read;
+                        while ((read = reader.Read(buffer, 0, buffer.Length)) != 0) writer.Write(buffer, 0, read);
+                    }
+                }
+            }
+        }
+    }
+
+    static void CheckFolder(string folder) {
+        RequireStandardUser();
+        LocalNtfs(folder);
+        CheckPlainPath(folder);
+    }
+
+    static void Publish(string source, string destination) {
+        CheckFolder(source);
+        CheckFolder(Path.GetDirectoryName(destination));
+        CopyTree(source, destination, LocalNtfs(destination), 64L * 1024 * 1024 * 1024, 200000, null);
+    }
+
+    static string ExitCode(uint code) {
+        return "0x" + code.ToString("X8") + (code == 0xC0000008 ? " (invalid Windows handle)" : "");
+    }
+
+    static int FindVisibleWindow(IntPtr job) {
+        int found = 0;
+        EnumWindows(delegate(IntPtr window, IntPtr ignored) {
+            if (!IsWindowVisible(window)) return true;
+            WindowBounds bounds;
+            // Message and event-target windows can be marked visible before the app has a usable window.
+            if (!GetWindowRect(window, out bounds) || bounds.Right - bounds.Left < 32 || bounds.Bottom - bounds.Top < 32) return true;
+            int cloaked;
+            if (DwmGetWindowAttribute(window, 14, out cloaked, 4) == 0 && cloaked != 0) return true;
+            int id;
+            GetWindowThreadProcessId(window, out id);
+            if (id == 0) return true;
+            IntPtr process = OpenProcess(0x1000, false, id);
+            if (process == IntPtr.Zero) return true;
+            try {
+                bool member;
+                if (!IsProcessInJob(process, job, out member) || !member) return true;
+                found = id;
+                return false;
+            } finally { CloseHandle(process); }
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    static void LabelLow(string windows, string folder) {
+        using (var labels = Process.Start(new ProcessStartInfo(Path.Combine(windows, "System32", "icacls.exe"),
+            Quote(folder) + " /setintegritylevel (OI)(CI)L /Q") { UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true })) {
+            var message = labels.StandardOutput.ReadToEnd() + labels.StandardError.ReadToEnd();
+            labels.WaitForExit();
+            if (labels.ExitCode != 0) throw new InvalidOperationException("Could not label the game workspace: " + message.Trim());
+        }
+    }
+
+    static int StorageCheck(GameStorage storage, IntPtr job, bool final) {
+        if (storage == null) return 0;
+        int result = storage.Check(final);
+        if (result == 0) return 0;
+        if (job != IntPtr.Zero && ActiveChildren(job))
+            Check(TerminateJobObject(job, (uint)result), "Stop the isolated session");
+        Console.Error.WriteLine(result == GameStorage.LimitExit ?
+            "The isolated session reached its game storage limit. The previous save was kept." :
+            "The game workspace drive is running low on free space.");
+        return result;
+    }
+
+    static bool StopRequested(string marker, IntPtr job, ref Stopwatch stopping) {
+        if (stopping == null && !File.Exists(marker)) return false;
+        if (stopping == null) {
+            stopping = Stopwatch.StartNew();
+            EnumWindows(delegate(IntPtr window, IntPtr ignored) {
+                int id;
+                GetWindowThreadProcessId(window, out id);
+                IntPtr process = OpenProcess(0x1000, false, id);
+                if (process == IntPtr.Zero) return true;
+                try {
+                    bool member;
+                    if (IsProcessInJob(process, job, out member) && member && IsWindowVisible(window))
+                        PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero);
+                    return true;
+                } finally { CloseHandle(process); }
+            }, IntPtr.Zero);
+        }
+        if (stopping.Elapsed.TotalSeconds < 7 || !ActiveChildren(job)) return false;
+        Check(TerminateJobObject(job, 249), "Stop the isolated session");
+        return true;
+    }
+
+    static int Run(string[] arguments, bool expectWindow, GameStorage storage, bool clipboardWrite = false) {
+        RequireStandardUser();
+        var root = Path.GetFullPath(arguments[0]);
+        var file = Path.GetFullPath(arguments[1]);
+        CheckPlainPath(root);
+        CheckPlainPath(file);
+        var readOnly = Path.Combine(root, "game") + Path.DirectorySeparatorChar;
+        var tools = Path.Combine(root, "tools") + Path.DirectorySeparatorChar;
+        var scratch = Path.Combine(root, "scratch");
+        var extracted = Path.Combine(scratch, "extracted") + Path.DirectorySeparatorChar;
+        var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        var commandHost = Path.Combine(windows, "System32", "cmd.exe");
+        var command = new StringBuilder(Quote(file));
+        var setup = file.Equals(commandHost, StringComparison.OrdinalIgnoreCase);
+        var runInGame = file.StartsWith(readOnly, StringComparison.OrdinalIgnoreCase);
+        var runInTools = file.StartsWith(tools, StringComparison.OrdinalIgnoreCase);
+        var runSetupExe = file.StartsWith(extracted, StringComparison.OrdinalIgnoreCase) &&
+            Array.IndexOf(new[] { "setup.exe", "install.exe", "applydreamm.exe" }, Path.GetFileName(file).ToLowerInvariant()) >= 0;
+        if ((!setup && !runInGame && !runInTools && !runSetupExe) || !File.Exists(file) || !Directory.Exists(readOnly))
+            throw new InvalidOperationException("Sandbox target is outside the staged game and tools folders.");
+        if (storage != null && (!expectWindow || (!runInGame && !runInTools)))
+            throw new InvalidOperationException("Managed storage is available only for sandboxed play.");
+        if (setup) {
+            if (arguments.Length != 3 || !arguments[2].StartsWith(extracted, StringComparison.OrdinalIgnoreCase) ||
+                !File.Exists(arguments[2]) || arguments[2].IndexOfAny(new char[] { '%', '!', '"', '\r', '\n' }) >= 0 ||
+                Array.IndexOf(new[] { ".bat", ".cmd" }, Path.GetExtension(arguments[2]).ToLowerInvariant()) == -1)
+                throw new InvalidOperationException("The setup script path is invalid.");
+            CheckPlainPath(arguments[2]);
+            command.Append(" /d /v:off /s /c \"\"").Append(arguments[2]).Append("\"\"");
+        } else {
+            for (int i = 2; i < arguments.Length; i++) command.Append(' ').Append(Quote(arguments[i]));
+        }
+
+        string profile = "PineLauncher." + Guid.NewGuid().ToString("N");
+        string logPath = storage == null ? Path.Combine(scratch, profile + ".log") : storage.Log;
+        IntPtr sid = IntPtr.Zero, list = IntPtr.Zero, tokenData = IntPtr.Zero, environment = IntPtr.Zero, job = IntPtr.Zero;
+        IntPtr handles = IntPtr.Zero, output = new IntPtr(-1), input = new IntPtr(-1), errorOutput = IntPtr.Zero;
+        bool initialized = false, resumed = false;
+        Child child = new Child();
+        Stopwatch stopping = null;
+        string stopMarker = Path.Combine(root, "stop-requested");
+        try {
+            if (storage != null) storage.Prepare(profile);
+            int created = CreateAppContainerProfile(profile, "PineLauncher", "One offline game session", IntPtr.Zero, 0, out sid);
+            if (created < 0) Marshal.ThrowExceptionForHR(created);
+            // Windows resolves AppContainer known folders beneath USERPROFILE and appends the package path to LOCALAPPDATA.
+            string appData = Path.Combine(scratch, "AppData");
+            string local = Path.Combine(appData, "Local");
+            string roaming = Path.Combine(appData, "Roaming");
+            string containerLocal = Path.Combine(local, "Packages", profile.ToLowerInvariant(), "AC");
+            string temp = Path.Combine(containerLocal, "Temp");
+            string webview = Path.Combine(scratch, "WebView2");
+            string publicProfile = Path.Combine(scratch, "Public");
+            string programData = Path.Combine(scratch, "ProgramData");
+            Directory.CreateDirectory(temp);
+            Directory.CreateDirectory(roaming);
+            Directory.CreateDirectory(Path.Combine(appData, "LocalLow"));
+            Directory.CreateDirectory(Path.Combine(scratch, "Saved Games"));
+            Directory.CreateDirectory(Path.Combine(scratch, "Documents"));
+            if (storage != null || setup || runSetupExe) {
+                foreach (string name in new[] { "Desktop", "Downloads", "Pictures", "Videos", "Music" })
+                    Directory.CreateDirectory(Path.Combine(scratch, name));
+                Directory.CreateDirectory(Path.Combine(publicProfile, "Documents"));
+                Directory.CreateDirectory(programData);
+                if (runInGame) Directory.CreateDirectory(webview);
+            }
+            var identity = new SecurityIdentifier(sid);
+            Grant(readOnly, identity, storage == null ? FileSystemRights.ReadAndExecute : FileSystemRights.Modify);
+            if (Directory.Exists(tools)) Grant(tools, identity, FileSystemRights.ReadAndExecute);
+            Grant(scratch, identity, FileSystemRights.Modify);
+            LabelLow(windows, scratch);
+            if (storage != null) {
+                LabelLow(windows, readOnly.TrimEnd(Path.DirectorySeparatorChar));
+                int storageIssue = StorageCheck(storage, IntPtr.Zero, true);
+                if (storageIssue != 0) return storageIssue;
+            }
+
+            IntPtr bytes = IntPtr.Zero;
+            InitializeProcThreadAttributeList(IntPtr.Zero, 2, 0, ref bytes);
+            if (bytes == IntPtr.Zero) throw new InvalidOperationException("AppContainer process attributes are unavailable.");
+            list = Marshal.AllocHGlobal(bytes);
+            Check(InitializeProcThreadAttributeList(list, 2, 0, ref bytes), "Initialize AppContainer");
+            initialized = true;
+            int size = Marshal.SizeOf(typeof(Capabilities));
+            tokenData = Marshal.AllocHGlobal(size);
+            Marshal.StructureToPtr(new Capabilities { Sid = sid }, tokenData, false);
+            Check(UpdateProcThreadAttribute(list, 0, new IntPtr(0x00020009), tokenData, new IntPtr(size), IntPtr.Zero, IntPtr.Zero), "Set AppContainer token");
+            var inherited = new Inheritance { Size = Marshal.SizeOf(typeof(Inheritance)), Inherit = true };
+            input = CreateFileW("NUL", 0x80000000, 3, ref inherited, 3, 0x80, IntPtr.Zero);
+            Check(input != new IntPtr(-1), "Prepare sandbox input");
+            output = CreateFileW(logPath, 0x40000000, 1, ref inherited, 2, 0x80, IntPtr.Zero);
+            Check(output != new IntPtr(-1), "Prepare sandbox output");
+            IntPtr self = GetCurrentProcess();
+            // Some runtimes close or replace one standard stream without closing the other.
+            Check(DuplicateHandle(self, output, self, out errorOutput, 0, true, 2), "Prepare separate sandbox error handle");
+            handles = Marshal.AllocHGlobal(3 * IntPtr.Size);
+            Marshal.WriteIntPtr(handles, input);
+            Marshal.WriteIntPtr(handles, IntPtr.Size, output);
+            Marshal.WriteIntPtr(handles, 2 * IntPtr.Size, errorOutput);
+            Check(UpdateProcThreadAttribute(list, 0, new IntPtr(0x00020002), handles, new IntPtr(3 * IntPtr.Size),
+                IntPtr.Zero, IntPtr.Zero), "Constrain inherited handles");
+            job = CreateJobObject(IntPtr.Zero, null);
+            Check(job != IntPtr.Zero, "Create Windows job");
+            JobSetting(job, 9, new ExtendedLimits { Basic = new BasicLimits { Flags = 0x2000 } });
+            // Clipboard read/write, system parameters, display switching, desktop switching, and exit Windows.
+            JobSetting(job, 4, clipboardWrite ? (uint)0xda : (uint)0xde);
+            var variables = new List<string> {
+                "APPDATA=" + roaming, "LOCALAPPDATA=" + local, "PATH=" + windows + "\\System32",
+                "SystemRoot=" + windows, "TEMP=" + temp, "TMP=" + temp, "USERPROFILE=" + scratch, "WINDIR=" + windows
+            };
+            if (storage != null || setup || runSetupExe) {
+                variables.Add("ALLUSERSPROFILE=" + programData);
+                variables.Add("APPDATALOW=" + containerLocal);
+                variables.Add("HOME=" + scratch);
+                variables.Add("HOMEDRIVE=" + Path.GetPathRoot(scratch).TrimEnd('\\'));
+                variables.Add("HOMEPATH=" + scratch.Substring(2));
+                variables.Add("PROGRAMDATA=" + programData);
+                variables.Add("PUBLIC=" + publicProfile);
+                if (runInGame) variables.Add("WEBVIEW2_USER_DATA_FOLDER=" + webview);
+            }
+            variables.Sort(StringComparer.OrdinalIgnoreCase);
+            string block = String.Join("\0", variables) + "\0\0";
+            environment = Marshal.StringToHGlobalUni(block);
+            var startup = new Startup { Size = (uint)Marshal.SizeOf(typeof(Startup)), Attributes = list,
+                Flags = 0x100, Input = input, Output = output, Error = errorOutput };
+            string cwd = runInGame || runSetupExe ? Path.GetDirectoryName(file) : (setup ? Path.GetDirectoryName(arguments[2]) : scratch);
+            const uint flags = 0x00080000 | 0x400 | 0x08000000 | 4; // Extended startup, Unicode, no console window, suspended.
+            Check(CreateProcessW(file, command, IntPtr.Zero, IntPtr.Zero, true, flags, environment, cwd, ref startup, out child),
+                "Create suspended sandbox process");
+            VerifyToken(child.Process, sid);
+            Check(AssignProcessToJobObject(job, child.Process), "Assign isolated process tree");
+            Check(ResumeThread(child.Thread) != uint.MaxValue, "Start verified sandbox process");
+            resumed = true;
+            Console.WriteLine("STARTED " + child.Id);
+            if (expectWindow) {
+                var elapsed = Stopwatch.StartNew();
+                while (true) {
+                    if (storage != null && StopRequested(stopMarker, job, ref stopping)) return 249;
+                    int storageIssue = StorageCheck(storage, job, false);
+                    if (storageIssue != 0) return storageIssue;
+                    int visible = FindVisibleWindow(job);
+                    if (visible != 0) { Console.WriteLine("VISIBLE " + visible); break; }
+                    if (!ActiveChildren(job)) {
+                        storageIssue = StorageCheck(storage, job, true);
+                        if (storageIssue != 0) return storageIssue;
+                        uint code;
+                        Check(GetExitCodeProcess(child.Process, out code), "Read sandbox exit code");
+                        Console.Error.WriteLine("The program closed before opening a visible game window. Exit: " + ExitCode(code) + ".");
+                        ReadLog(logPath);
+                        return code == 0 ? 252 : unchecked((int)code);
+                    }
+                    if (elapsed.Elapsed.TotalSeconds >= 60) {
+                        Console.Error.WriteLine("No game window opened within 60 seconds. PineLauncher stopped the isolated session. This program may need resources unavailable inside AppContainer.");
+                        ReadLog(logPath);
+                        return 251;
+                    }
+                    Thread.Sleep(125);
+                }
+            }
+            if (storage == null) Check(WaitForSingleObject(child.Process, uint.MaxValue) == 0, "Wait for sandbox process");
+            else {
+                uint wait;
+                while ((wait = WaitForSingleObject(child.Process, 125)) == 258) {
+                    if (StopRequested(stopMarker, job, ref stopping)) return 249;
+                    int storageIssue = StorageCheck(storage, job, false);
+                    if (storageIssue != 0) return storageIssue;
+                }
+                Check(wait == 0, "Wait for sandbox process");
+            }
+            uint result;
+            Check(GetExitCodeProcess(child.Process, out result), "Read sandbox exit code");
+            if (result == 0) {
+                while (ActiveChildren(job)) {
+                    if (storage != null && StopRequested(stopMarker, job, ref stopping)) return 249;
+                    int storageIssue = StorageCheck(storage, job, false);
+                    if (storageIssue != 0) return storageIssue;
+                    Thread.Sleep(125);
+                }
+                int finalIssue = StorageCheck(storage, job, true);
+                if (finalIssue != 0) return finalIssue;
+                if (storage != null) storage.Capture();
+            }
+            if (result != 0) {
+                CloseHandle(output);
+                output = new IntPtr(-1);
+                CloseHandle(errorOutput);
+                errorOutput = IntPtr.Zero;
+                Console.Error.WriteLine("The sandboxed program exited with " + ExitCode(result) + ".");
+                ReadLog(logPath);
+            }
+            return unchecked((int)result);
+        } finally {
+            if (child.Process != IntPtr.Zero && !resumed) TerminateProcess(child.Process, 1);
+            if (job != IntPtr.Zero) CloseHandle(job);
+            if (child.Process != IntPtr.Zero) CloseHandle(child.Process);
+            if (child.Thread != IntPtr.Zero) CloseHandle(child.Thread);
+            if (environment != IntPtr.Zero) Marshal.FreeHGlobal(environment);
+            if (output != new IntPtr(-1)) CloseHandle(output);
+            if (errorOutput != IntPtr.Zero) CloseHandle(errorOutput);
+            if (input != new IntPtr(-1)) CloseHandle(input);
+            if (handles != IntPtr.Zero) Marshal.FreeHGlobal(handles);
+            if (tokenData != IntPtr.Zero) Marshal.FreeHGlobal(tokenData);
+            if (initialized) DeleteProcThreadAttributeList(list);
+            if (list != IntPtr.Zero) Marshal.FreeHGlobal(list);
+            if (sid != IntPtr.Zero) { FreeSid(sid); DeleteAppContainerProfile(profile); }
+        }
+    }
+
+    static void ReadLog(string path) {
+        try {
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) {
+                if (stream.Length > 6000) stream.Seek(-6000, SeekOrigin.End);
+                using (var reader = new StreamReader(stream)) {
+                    var buffer = new char[6000];
+                    int count = reader.ReadBlock(buffer, 0, buffer.Length);
+                    if (count > 0) Console.Error.WriteLine(buffer, 0, count);
+                }
+            }
+        } catch (IOException) { /* Exit code remains available. */ }
+    }
+
+    static int Main(string[] args) {
+        try {
+            AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling", false);
+            AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
+            if (args.Length == 1 && args[0] == "--version") { Console.WriteLine("PineRunner AppContainer 6"); return 0; }
+            if (args.Length == 3 && args[0] == "--stage") { Stage(args[1], args[2]); Console.WriteLine("STAGED"); return 0; }
+            if (args.Length == 2 && args[0] == "--check-folder") { CheckFolder(args[1]); Console.WriteLine("VERIFIED"); return 0; }
+            if (args.Length == 3 && args[0] == "--publish") { Publish(args[1], args[2]); Console.WriteLine("COPIED"); return 0; }
+            if (args.Length >= 6 && (args[0] == "--play-storage" || args[0] == "--play-storage-clipboard-write")) {
+                long limit;
+                if (!long.TryParse(args[1], out limit) || limit < 0 || (args[2] != "keep" && args[2] != "temporary"))
+                    throw new ArgumentException("The game storage settings are invalid.");
+                if (args[3] != "-") CheckFolder(args[3]);
+                CheckFolder(args[4]);
+                var storage = new GameStorage(args[4], args[3], limit, args[2] == "keep");
+                var arguments = new string[args.Length - 4];
+                Array.Copy(args, 4, arguments, 0, arguments.Length);
+                return Run(arguments, true, storage, args[0] == "--play-storage-clipboard-write");
+            }
+            bool expectWindow = args.Length > 0 && args[0] == "--window";
+            if (expectWindow) {
+                string[] remaining = new string[args.Length - 1];
+                Array.Copy(args, 1, remaining, 0, remaining.Length);
+                args = remaining;
+            }
+            if (args.Length < 2) throw new ArgumentException("Expected a staging folder and executable.");
+            return Run(args, expectWindow, null);
+        } catch (Exception error) {
+            Console.Error.WriteLine(error.Message);
+            return 250;
+        }
+    }
+}
+

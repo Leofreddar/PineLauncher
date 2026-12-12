@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PineLauncher</title>
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <button class="brand" data-action="library" aria-label="PineLauncher library">
+      <img src="art/pine.svg" alt="" width="31" height="31">
+      <span>PineLauncher</span>
+    </button>
+    <nav id="primary" class="primary" aria-label="Main navigation"></nav>
+    <div class="top-spacer"></div>
+    <div class="search" role="search">
+      <span id="search-icon"></span>
+      <input id="search" type="search" autocomplete="off" placeholder="Search games..." aria-label="Search games">
+      <button id="clear-search" type="button" class="search-clear" data-action="clear-search" aria-label="Clear search"></button>
+      <kbd>Ctrl + K</kbd>
+    </div>
+    <button id="settings" class="top-link settings-trigger" data-action="settings" aria-label="Settings" title="Settings"></button>
+    <div class="caption-space" aria-hidden="true"></div>
+  </header>
+  <div id="backbar" class="backbar" hidden></div>
+  <main id="main" class="main" tabindex="-1" aria-busy="true"></main>
+  <dialog id="modal" aria-labelledby="modal-heading"></dialog>
+  <dialog id="approval" aria-labelledby="approval-heading"></dialog>
+  <dialog id="viewer" aria-label="Screenshot viewer"></dialog>
+  <div id="game-tip" role="tooltip" hidden></div>
+  <div id="game-menu" role="menu" hidden></div>
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>
+

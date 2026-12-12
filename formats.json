@@ -1,0 +1,10 @@
+{
+  "exe": "appcontainer",
+  "com": "dosbox",
+  "bat": "dosbox",
+  "iso": "dosbox",
+  "cue": "dosbox",
+  "bin": "paired-cue",
+  "portableFolder": "native-executable"
+}
+

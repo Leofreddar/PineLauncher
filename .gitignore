@@ -1,0 +1,4 @@
+node_modules/
+*.log
+/native/PineRunner.exe
+/native/aria2/
