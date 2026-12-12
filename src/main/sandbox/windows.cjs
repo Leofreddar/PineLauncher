@@ -27,8 +27,9 @@ function helper(runner, args, expected, signal) {
   });
 }
 
-function run(binary, args, onExit, windowRequired = false) {
-  const child = spawn(binary, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+function run(binary, args, onExit, windowRequired = false, focusOwner = '') {
+  const child = spawn(binary, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, PINELAUNCHER_FOCUS_OWNER: focusOwner } });
   let stdout = '';
   let stderr = '';
   let started;
@@ -115,7 +116,7 @@ class WindowsSandbox {
   verifyFolder(folder) { return helper(this.runner, ['--check-folder', folder], 'VERIFIED'); }
   publish(source, destination) { return helper(this.runner, ['--publish', source, destination], 'COPIED'); }
 
-  async launch(game, verifyTarget, clipboardWrite = false) {
+  async launch(game, verifyTarget, clipboardWrite = false, focusOwner = '', readOnlyInstall = false) {
     requireGameTarget(game.target);
     this.#active++;
     const activity = { preparing: new AbortController() };
@@ -141,6 +142,10 @@ class WindowsSandbox {
       localWindowsPath(game.root);
       const executable = relativeTarget(game.root, game.target);
       const adapter = selectSandbox(host, await inspectGame(game.target));
+      if (readOnlyInstall && (adapter !== 'appcontainer' ||
+          !game.installSession || path.relative(game.root, game.managedRoot || '') || !/\.exe$/i.test(game.target))) {
+        throw new Error('Play without a copy is available for PineLauncher-managed Windows games.');
+      }
       signal.throwIfAborted();
       lease = await this.storage.checkout(game);
       if (!lease.keep) this.onExit?.({ id: game.id, notice: true,
@@ -150,23 +155,31 @@ class WindowsSandbox {
       if ((await fs.realpath(this.sessions)).toLowerCase() !== this.sessions.toLowerCase()) {
         throw new Error('The staging directory uses a filesystem link.');
       }
+      if (!readOnlyInstall && game.managedRoot && Number.isSafeInteger(game.storageBytes) && game.storageBytes > 0) {
+        const disk = await fs.statfs(this.sessions, { bigint: true });
+        if (disk.bavail * disk.bsize < BigInt(game.storageBytes) + 2n * 1024n ** 3n) {
+          throw new Error('Free disk space on the sandbox drive or choose Play without a copy under Game options.');
+        }
+      }
       directory = await fs.mkdtemp(path.join(this.sessions, 'play-'));
       signal.throwIfAborted();
-      await stage(game.root, directory, this.runner, signal);
-      const stagedExe = path.join(directory, 'game', executable);
-      selectSandbox(host, await inspectGame(stagedExe));
-      if ('local-' + await hashExecutable(stagedExe) !== game.id) {
+      if (!readOnlyInstall) await stage(game.root, directory, this.runner, signal);
+      const launchFile = readOnlyInstall ? game.target : path.join(directory, 'game', executable);
+      selectSandbox(host, await inspectGame(launchFile));
+      if ('local-' + await hashExecutable(launchFile) !== game.id) {
         throw new Error('The executable has changed. Import it again before playing.');
       }
-      const args = adapter === 'dosbox' ? await this.dosArguments(directory, stagedExe) : [directory, stagedExe];
+      const args = adapter === 'dosbox' ? await this.dosArguments(directory, launchFile) : [directory, launchFile];
+      if (readOnlyInstall) args.push(game.managedRoot);
       signal.throwIfAborted();
       activity.directory = directory;
-      const child = run(this.runner, [clipboardWrite ? '--play-storage-clipboard-write' : '--play-storage',
+      const mode = readOnlyInstall ? '--play-installed' : clipboardWrite ? '--play-storage-clipboard-write' : '--play-storage';
+      const child = run(this.runner, [mode,
         String(lease.limit * gigabyte), lease.keep ? 'keep' : 'temporary',
         lease.snapshot || '-', ...args], (message, code) => {
         if (activity.stopping && code === 249) return;
         this.onExit?.({ id: game.id, message: exitSummary(message) });
-      }, true);
+      }, true, focusOwner);
       const cleanup = directory;
       const session = lease;
       handedOff = true;

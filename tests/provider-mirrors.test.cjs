@@ -62,3 +62,31 @@ test('Popular returns Ocean listings when Ocean is the only selected provider', 
   const result = await catalog.page('popular', 0, '', { providers: ['ocean'] });
   assert.deepEqual(result.games.map(game => [game.title, game.providerId]), [['Fixture', 'ocean']]);
 });
+
+test('SteamRIP searches its public index and exposes allowlisted mirrors without leaking their URLs into game details', async () => {
+  const delivered = [];
+  const catalog = new Catalog(async url => {
+    delivered.push(String(url));
+    return new Response(JSON.stringify({ downloads: [
+      { title: 'Fixture', fileSize: '4.6 GB', uploadDate: '2026-01-01', uris: ['https://gofile.io/d/ABC123',
+        'https://pixeldrain.com/u/PGf4ZX7y', 'https://lookalike.example/d/ABC123', 'https://gofile.io/d/nope#fragment'] },
+      { title: 'Untrusted', uris: ['https://unconfigured.example/download.exe'] }
+    ] }), { headers: { 'content-type': 'text/plain' } });
+  });
+  const first = await catalog.page('search', 0, 'Fixture', { providers: ['steamrip'] });
+  const game = first.games[0];
+  assert.equal(first.games.length, 1);
+  assert.equal(game.downloadSize, 4600000000);
+  const source = catalog.sources.get('steamrip');
+  assert.deepEqual(delivered, [source.config.feedUrl]);
+  const payload = await source.resolvePageAsync(game.page);
+  assert.deepEqual(source.browserOffers(payload).map(offer => [offer[0].mirror, offer[0].url]), [
+    ['Pixeldrain', 'https://pixeldrain.com/api/file/PGf4ZX7y?download'], ['GoFile', 'https://gofile.io/d/ABC123']
+  ]);
+  const detail = await catalog.shared('steamrip', new URL(game.page).pathname);
+  assert.equal(detail.title, 'Fixture');
+  assert.equal(detail.sourceLink, false);
+  assert.deepEqual(detail.mirrors, ['Pixeldrain', 'GoFile']);
+  assert.equal(JSON.stringify(detail).includes('PGf4ZX7y'), false);
+  await assert.rejects(source.resolvePageAsync('https://steamrip.com/not-in-feed/'), /no longer listed/);
+});

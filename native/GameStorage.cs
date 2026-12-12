@@ -24,16 +24,19 @@ internal sealed class GameStorage
     readonly string game, scratch, log, capture, previous;
     readonly long limit;
     readonly bool retain;
+    readonly bool trackGame;
     readonly DriveInfo drive;
     readonly Dictionary<string, Item> original = new Dictionary<string, Item>(StringComparer.OrdinalIgnoreCase);
     readonly Stopwatch clock = Stopwatch.StartNew();
     long lastCheck = -750;
+    long retainedGameBytes;
     string packages, package;
 
-    internal GameStorage(string root, string previous, long limit, bool retain) {
+    internal GameStorage(string root, string previous, long limit, bool retain, bool trackGame = true) {
         this.previous = previous;
         this.limit = limit;
         this.retain = retain;
+        this.trackGame = trackGame;
         game = Path.Combine(root, "game");
         scratch = Path.Combine(root, "scratch");
         log = Path.Combine(root, "game-output.log");
@@ -95,7 +98,7 @@ internal sealed class GameStorage
     }
 
     internal void Prepare(string profile) {
-        foreach (var file in Files(game, false)) original.Add(file.Relative, file);
+        if (trackGame) foreach (var file in Files(game, false)) original.Add(file.Relative, file);
         packages = Path.Combine("AppData", "Local", "Packages");
         package = Path.Combine(packages, profile.ToLowerInvariant());
         Directory.CreateDirectory(scratch);
@@ -110,7 +113,9 @@ internal sealed class GameStorage
         Restore(savedProfile, scratch, buffer, false);
         Restore(Path.Combine(previous, "package"), Path.Combine(scratch, package), buffer, false);
         if (!File.Exists(Path.Combine(previous, "storage-v2"))) MigrateLocalFiles(savedProfile, buffer);
-        Restore(Path.Combine(previous, "changes"), game, buffer, true);
+        string changes = Path.Combine(previous, "changes");
+        if (trackGame) Restore(changes, game, buffer, true);
+        else if (Directory.Exists(changes)) foreach (var file in Files(changes, false)) retainedGameBytes += file.Length;
     }
 
     void MigrateLocalFiles(string savedProfile, byte[] buffer) {
@@ -139,9 +144,9 @@ internal sealed class GameStorage
         lastCheck = clock.ElapsedMilliseconds;
         if (drive.AvailableFreeSpace < Reserve) return DiskExit;
         if (limit == 0) return 0;
-        long used = File.Exists(log) ? new FileInfo(log).Length : 0;
+        long used = retainedGameBytes + (File.Exists(log) ? new FileInfo(log).Length : 0);
         foreach (var file in Files(scratch, !final)) used += file.Length;
-        foreach (var file in Files(game, !final)) if (Changed(file)) used += file.Length;
+        if (trackGame) foreach (var file in Files(game, !final)) if (Changed(file)) used += file.Length;
         if (used <= limit) return 0;
         Console.WriteLine("STORAGE_LIMIT " + used);
         return LimitExit;
@@ -162,9 +167,11 @@ internal sealed class GameStorage
                 Copy(file, Path.Combine(profile, file.Relative), buffer, false);
             }
         }
-        foreach (var file in Files(game, false)) {
+        string changedFiles = Path.Combine(capture, "changes");
+        if (!trackGame && previous != "-") Restore(Path.Combine(previous, "changes"), changedFiles, buffer, true);
+        if (trackGame) foreach (var file in Files(game, false)) {
             if (Changed(file) && !Programs.Contains(Path.GetExtension(file.Relative)))
-                Copy(file, Path.Combine(capture, "changes", file.Relative), buffer, false);
+                Copy(file, Path.Combine(changedFiles, file.Relative), buffer, false);
         }
     }
 }

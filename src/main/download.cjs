@@ -12,6 +12,11 @@ const { newerVersion } = require('./updates.cjs');
 const sessionId = /^(?:web-[a-f0-9]{64}|dl-[a-f0-9]{32})$/;
 const pauseTransfer = new Error('Transfer paused');
 
+function offerId(offer) {
+  return createHash('sha256').update(JSON.stringify(offer.map(({ url, method, body }) => [url, method, body?.toString()])))
+    .digest('hex').slice(0, 24);
+}
+
 function uniqueArchives(parts) {
   const groups = new Map();
   for (const part of parts) {
@@ -133,6 +138,8 @@ async function transferPart(source, part, referer, directory, report, control, l
 }
 
 class DownloadQueue {
+  #mirrorStarts = new Map();
+
   constructor(directory, archiver, sandbox, onProgress, browser) {
     this.directory = directory;
     this.archiver = archiver;
@@ -153,6 +160,18 @@ class DownloadQueue {
     await this.sandbox.verifyFolder(root);
     if (recycle) await recycle(root);
     else await fs.rm(root, { force: true, recursive: true, maxRetries: 5, retryDelay: 100 });
+  }
+
+  #rankMirrors(source, offers, payload, stored) {
+    const saved = new Set(stored.filter(entry => entry.isFile() &&
+      (archiveFilename(entry.name) || /\.(?:partial|crdownload|aria2)$/i.test(entry.name)))
+      .map(entry => path.relative(payload, entry.parentPath).split(path.sep)[0]));
+    return offers.map((offer, index) => {
+      const start = offer[0];
+      const score = this.#mirrorStarts.get(source.id + ':' + start.mirror);
+      return { offer, rank: saved.has(offerId(offer)) ? -2 : start.transfer === 'torrent' ? -1 :
+        score && Date.now() - score.at < 30 * 60 * 1000 ? score.delay : 10000 + index * 3500 };
+    }).sort((a, b) => a.rank - b.rank).map(entry => entry.offer);
   }
 
   async download(game, source, control, progress = this.onProgress) {
@@ -227,23 +246,37 @@ class DownloadQueue {
     };
     if (!parts.length) {
       const failures = [];
-      for (const offer of browserOffers) {
-        const key = createHash('sha256').update(JSON.stringify(offer.map(({ url, method, body }) => [url, method, body?.toString()]))).digest('hex').slice(0, 24);
+      const ordered = game.mirror ? browserOffers : this.#rankMirrors(source, browserOffers, payload, stored);
+      for (const offer of ordered) {
+        const key = offerId(offer);
         const directory = path.join(payload, key);
         await fs.mkdir(directory, { recursive: true });
         await this.sandbox.verifyFolder(directory);
         const incoming = [];
         let received = 0;
+        const first = offer[0];
+        const mirrorKey = source.id + ':' + first.mirror;
+        const startedAt = Date.now();
+        let started = false;
+        const recordStart = delay => {
+          if (!first.mirror || first.transfer === 'torrent' || control?.paused) return;
+          const previous = this.#mirrorStarts.get(mirrorKey);
+          this.#mirrorStarts.set(mirrorKey, { at: Date.now(), delay: previous ? Math.round((delay * 2 + previous.delay) / 3) : delay });
+        };
         let checking = false;
         try {
           for (const start of offer) {
             await control?.wait();
             const batch = await this.browser({ source, start: { ...start, interactive: Boolean(game.mirror) },
               referer: game.page, directory,
-              space: space - 2n * BigInt(received), control, report: event => report(event.message ? event : {
-                ...event, overallBytes: received + event.overallBytes,
-                overallTotal: offer.length === 1 ? event.overallTotal : advertised || null
-              }) });
+              space: space - 2n * BigInt(received), control, report: event => {
+                if (!started && event.overallBytes > 0) {
+                  started = true;
+                  recordStart(Date.now() - startedAt);
+                }
+                report(event.message ? event : { ...event, overallBytes: received + event.overallBytes,
+                  overallTotal: offer.length === 1 ? event.overallTotal : advertised || null });
+              } });
             if (start.transfer === 'torrent' && batch?.torrent) {
               const files = batch.torrent;
               if (files !== path.join(directory, 'files')) throw new Error('The torrent output is unavailable.');
@@ -280,6 +313,7 @@ class DownloadQueue {
           return await unpack(selected[0], directory);
         } catch (error) {
           control?.signal.throwIfAborted();
+          if (!started && !checking) recordStart(45000);
           failures.push((offer[0]?.mirror ? offer[0].mirror + ': ' : '') + error.message);
           if (checking) await discard(...incoming.map(part => path.join(directory, part.name)));
         }

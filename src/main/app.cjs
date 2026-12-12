@@ -603,14 +603,19 @@ async function handlers() {
   playGame = async (id, permission = '', confirmed = false) => {
     const game = library.find(id) || (onlineId.test(id) && library.snapshot().local.find(entry => entry.catalogId === id));
     if (!game) throw new Error('Import a local executable before choosing Play.');
-    if (!['', 'clipboard-write'].includes(permission)) throw new Error('This sandbox permission is unavailable.');
+    if (!['', 'clipboard-write', 'read-only-install'].includes(permission)) throw new Error('This sandbox permission is unavailable.');
     if (maintenance.has(game.id)) throw new Error('This game is being uninstalled.');
     requireGameTarget(game.target);
     if (sandbox.gameBusy(game.id)) return false;
     if (permission) {
       if (!window || confirmed !== true || sandbox.gameBusy(game.id) || library.find(game.id)?.target !== game.target) return false;
     }
-    return sandbox.launch(game, () => downloads.requirePrepared(game.target), Boolean(permission));
+    if (permission === 'read-only-install' && !installer.canUninstall(game)) {
+      throw new Error('Only PineLauncher-managed games can play without a copy.');
+    }
+    const handle = window?.getNativeWindowHandle();
+    const focusOwner = handle?.length === 8 ? handle.readBigUInt64LE().toString() : '';
+    return sandbox.launch(game, () => downloads.requirePrepared(game.target), permission === 'clipboard-write', focusOwner, permission === 'read-only-install');
   };
   bind('play', playGame);
   function shareLink(id) {

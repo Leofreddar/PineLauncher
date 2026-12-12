@@ -100,7 +100,7 @@ class Catalog {
         seen.add(page);
         games.push({ id: idFor(page), page, title: item.title.slice(0, 180),
           cover: source.artwork(item.cover, feed.address), origin: 'web', provider: source.displayName,
-          providerId: source.id, genres: item.genres || [] });
+          providerId: source.id, genres: item.genres || [], ...(item.downloadSize ? { downloadSize: item.downloadSize } : {}) });
       }
       return { games: this.#remember(games), next: feed.next };
     })().catch(error => {

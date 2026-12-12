@@ -319,7 +319,8 @@ class DownloadManager {
       const mirror = task.record.game.mirror;
       const siblings = [...this.#lanes.values()].filter(active => active.source.id === task.source.id);
       if (siblings.some(active => !mirror || !active.record.game.mirror)) continue;
-      const sameMirror = siblings.filter(active => active.record.game.mirror.toLowerCase() === mirror?.toLowerCase()).length;
+      const sameMirror = mirror ? [...this.#lanes.values()].filter(active =>
+        active.record.game.mirror?.toLowerCase() === mirror.toLowerCase()).length : 0;
       const capacity = task.source.simultaneousMirrors?.includes(mirror) ? 2 : 1;
       if (sameMirror >= capacity) continue;
       this.#waiting.splice(this.#waiting.indexOf(task), 1);

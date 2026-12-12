@@ -431,7 +431,7 @@ function details(game) {
     '<div class="detail-lead">' + tileIcon(game) + '<h1>' + escape(game.title) + '</h1></div><div class="detail-actions">' +
     (local ? actions + editor + downloadAction : downloadAction + queue + mirrors + actions + editor) +
     button('Share', 'share', 'share', 'ghost', game.id) +
-    (!local ? '<button class="text-button" data-action="store" data-id="' + escape(game.id) + '">Source' + icon('external', 13) + '</button>' : '') +
+    (!local && game.sourceLink !== false ? '<button class="text-button" data-action="store" data-id="' + escape(game.id) + '">Source' + icon('external', 13) + '</button>' : '') +
     '</div>' + info + activity +
     (cover ? image(cover, 'class="detail-hero"') : '') +
     (game.description ? '<section class="detail-section"><h2>Overview</h2><p>' + escape(game.description) + '</p></section>' : '') +
@@ -586,6 +586,7 @@ function pushHistory() {
   state.forward = [];
 }
 function moveHistory(direction) {
+  if (direction < 0 && state.tab === 'settings') return go('settings');
   const from = direction < 0 ? state.history : state.forward;
   const to = direction < 0 ? state.forward : state.history;
   if (!from.length) return;
@@ -771,7 +772,10 @@ const menuActions = [
 ];
 
 function gameMenu(game) {
-  if (game.origin === 'local') return menuActions.filter(([, action]) => action !== 'library-uninstall' || (game.installed && game.uninstallable));
+  if (game.origin === 'local') return [
+    ...(game.installed && game.uninstallable && /\.exe$/i.test(game.target || '') ? [['Play without a copy', 'play-readonly', 'play']] : []),
+    ...menuActions.filter(([, action]) => action !== 'library-uninstall' || (game.installed && game.uninstallable))
+  ];
   return [['Open game', 'detail', 'library'], ['Remove from Library', 'library-remove', 'trash'],
     ...(game.uninstallable || transferFor(game)?.canUninstall ? [['Uninstall', 'library-uninstall', 'eject']] : []),
     ['Create desktop shortcut', 'desktop-shortcut', 'shortcut']];
@@ -1026,6 +1030,7 @@ async function action(name, id, control) {
     case 'import': return showImport();
     case 'close': state.pendingDownload = null; return modal.close();
     case 'play': return play(id);
+    case 'play-readonly': modal.close(); return play(id, 'read-only-install', true);
     case 'play-clipboard':
       modal.close();
       approvalRequest = { type: 'clipboard', id };

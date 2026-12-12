@@ -78,8 +78,9 @@ async function request(fetcher, url, referer, options = {}) {
     headers: { ...headers(referer), ...extra }
   });
 }
-async function readHtml(response) {
-  if (!response.ok || !response.headers.get('content-type')?.match(/text\/html|application\/(?:xhtml\+xml|json)/i) ||
+async function readHtml(response, { allowText = false } = {}) {
+  const type = response.headers.get('content-type') || '';
+  if (!response.ok || !(/text\/html|application\/(?:xhtml\+xml|json)/i.test(type) || allowText && /^text\/plain\b/i.test(type)) ||
       !response.body || Number(response.headers.get('content-length')) > maxHtml) {
     await response.body?.cancel();
     throw new Error('The source did not return a readable listing.');
@@ -278,5 +279,5 @@ function source(config, declarations, fetcher = fetch) {
     }
   };
 }
-module.exports = { source, anchors, attributes, plain, imageSource, openGraphImage, safeUrl, httpAddress, partNumber, request, bytesFromString, resolveParts, articleDetails, categories };
+module.exports = { source, anchors, attributes, plain, imageSource, openGraphImage, safeUrl, httpAddress, partNumber, request, readHtml, bytesFromString, resolveParts, articleDetails, categories };
 

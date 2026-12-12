@@ -1,7 +1,8 @@
 const path = require('node:path');
 const fs = require('node:fs/promises');
 const { safeUrl } = require('./resolver.cjs');
-const factories = { igg: require('./igg.cjs'), ocean: require('./ocean.cjs'), sunlocked: require('./sunlocked.cjs'), custom: require('./custom.cjs') };
+const factories = { igg: require('./igg.cjs'), ocean: require('./ocean.cjs'), sunlocked: require('./sunlocked.cjs'),
+  steamrip: require('./steamrip.cjs'), custom: require('./custom.cjs') };
 
 function buildSources(settings, fetcher = fetch) {
   if (!Array.isArray(settings)) throw new Error('sources.json must contain a source array.');

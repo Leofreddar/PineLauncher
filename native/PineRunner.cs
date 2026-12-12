@@ -89,8 +89,22 @@ internal static class PineRunner
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out WindowBounds bounds);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr window);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out int id);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out int data, int bytes);
+    [StructLayout(LayoutKind.Sequential)]
+    struct FileIdentity {
+        internal uint Attributes, CreatedLow, CreatedHigh, AccessedLow, AccessedHigh, ModifiedLow, ModifiedHigh;
+        internal uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandle(IntPtr file, out FileIdentity information);
+    [DllImport("advapi32.dll")] static extern uint GetSecurityInfo(
+        IntPtr file, int type, uint information, IntPtr owner, IntPtr group, IntPtr dacl, out IntPtr sacl, out IntPtr descriptor);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetAce(IntPtr acl, int index, out IntPtr ace);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr pointer);
 
     static void Check(bool success, string operation) {
         if (success) return;
@@ -99,12 +113,71 @@ internal static class PineRunner
             throw new Win32Exception(code, "Windows rejected this executable because of a DLL relocation conflict (623). Use a compatible installer or an extracted game executable.");
         throw new Win32Exception(code, operation + " failed (" + code + ").");
     }
-    static void Grant(string folder, SecurityIdentifier sid, FileSystemRights rights) {
+    static void SetGrant(string folder, SecurityIdentifier sid, FileSystemRights rights, bool remove = false) {
         var info = new DirectoryInfo(folder);
         var acl = info.GetAccessControl();
-        acl.AddAccessRule(new FileSystemAccessRule(sid, rights, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
-            PropagationFlags.None, AccessControlType.Allow));
+        var rule = new FileSystemAccessRule(sid, rights, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+            PropagationFlags.None, AccessControlType.Allow);
+        if (remove) acl.RemoveAccessRuleSpecific(rule);
+        else acl.AddAccessRule(rule);
         info.SetAccessControl(acl);
+    }
+
+    static void RequireMediumLabel(IntPtr file) {
+        IntPtr acl, descriptor;
+        uint error = GetSecurityInfo(file, 1, 0x10, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out acl, out descriptor);
+        try {
+            if (error != 0) throw new Win32Exception((int)error, "Could not verify the installed game's integrity label.");
+            // Windows applies medium integrity to objects without a mandatory label.
+            if (acl == IntPtr.Zero) return;
+            int count = Marshal.ReadInt16(acl, 4);
+            for (int i = 0; i < count; i++) {
+                IntPtr ace;
+                Check(GetAce(acl, i, out ace), "Read installed game's mandatory label");
+                if (Marshal.ReadByte(ace) != 0x11 || (Marshal.ReadByte(ace, 1) & 8) != 0) continue;
+                var sid = new SecurityIdentifier(IntPtr.Add(ace, 8)).Value;
+                uint integrity;
+                if (!sid.StartsWith("S-1-16-", StringComparison.Ordinal) || !UInt32.TryParse(sid.Substring(7), out integrity) ||
+                    integrity < 8192 || (Marshal.ReadInt32(ace, 4) & 1) == 0)
+                    throw new InvalidOperationException("The installed folder does not have a read-only integrity boundary. Use the isolated copy.");
+            }
+        } finally { if (descriptor != IntPtr.Zero) LocalFree(descriptor); }
+    }
+
+    static void CheckInstalledEntry(string path, bool directory) {
+        var attributes = new Inheritance { Size = Marshal.SizeOf(typeof(Inheritance)) };
+        var handle = CreateFileW(path, 0x20080, 7, ref attributes, 3, 0x02200000, IntPtr.Zero);
+        Check(handle != new IntPtr(-1), "Inspect installed file");
+        try {
+            FileIdentity info;
+            Check(GetFileInformationByHandle(handle, out info), "Read installed file information");
+            const FileAttributes blocked = FileAttributes.ReparsePoint | FileAttributes.Offline | FileAttributes.Encrypted | FileAttributes.Device;
+            if ((((FileAttributes)info.Attributes & FileAttributes.Directory) != 0) != directory ||
+                ((FileAttributes)info.Attributes & blocked) != 0 || !directory && info.Links != 1)
+                throw new InvalidOperationException("The installed game contains a linked or special file. Use the isolated copy.");
+            RequireMediumLabel(handle);
+        } finally { CloseHandle(handle); }
+    }
+
+    static void CheckInstalledTree(string install, string session) {
+        LocalNtfs(install);
+        CheckPlainPath(install);
+        if (ContainsPath(install, session) || ContainsPath(session, install) ||
+            !Regex.IsMatch(Path.GetFileName(install), @" - [a-f0-9]{8}$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+            throw new InvalidOperationException("Play without a copy requires a separate PineLauncher-managed folder.");
+        var pending = new Stack<string>();
+        pending.Push(@"\\?\" + install);
+        int count = 0;
+        while (pending.Count > 0) {
+            var folder = pending.Pop();
+            CheckInstalledEntry(folder, true);
+            foreach (var item in Directory.EnumerateFileSystemEntries(folder)) {
+                if (++count > 200000) throw new InvalidOperationException("The installed game contains too many files to verify.");
+                var attributes = File.GetAttributes(item);
+                if ((attributes & FileAttributes.Directory) != 0) pending.Push(item);
+                else CheckInstalledEntry(item, false);
+            }
+        }
     }
     static string Quote(string value) {
         var result = new StringBuilder("\"");
@@ -138,7 +211,7 @@ internal static class PineRunner
         var memory = QueryToken(token, field);
         try { return Marshal.ReadInt32(memory); } finally { Marshal.FreeHGlobal(memory); }
     }
-    static void VerifyToken(IntPtr process, IntPtr expected) {
+    static void VerifyToken(IntPtr process, IntPtr expected, bool readOnlyInstall) {
         IntPtr token;
         Check(OpenProcessToken(process, 8, out token), "Read child token");
         try {
@@ -149,6 +222,13 @@ internal static class PineRunner
             try {
                 if (!EqualSid(expected, Marshal.ReadIntPtr(container))) throw new InvalidOperationException("AppContainer identity mismatch.");
             } finally { Marshal.FreeHGlobal(container); }
+            if (readOnlyInstall) {
+                var integrity = QueryToken(token, 25);
+                try {
+                    if (new SecurityIdentifier(Marshal.ReadIntPtr(integrity)).Value != "S-1-16-4096" || (TokenNumber(token, 27) & 1) == 0)
+                        throw new InvalidOperationException("The read-only installation needs a low-integrity, no-write-up token.");
+                } finally { Marshal.FreeHGlobal(integrity); }
+            }
         } finally { CloseHandle(token); }
     }
     static bool ActiveChildren(IntPtr job) {
@@ -267,7 +347,7 @@ internal static class PineRunner
         return "0x" + code.ToString("X8") + (code == 0xC0000008 ? " (invalid Windows handle)" : "");
     }
 
-    static int FindVisibleWindow(IntPtr job) {
+    static int FindVisibleWindow(IntPtr job, IntPtr focusOwner) {
         int found = 0;
         EnumWindows(delegate(IntPtr window, IntPtr ignored) {
             if (!IsWindowVisible(window)) return true;
@@ -285,6 +365,8 @@ internal static class PineRunner
                 bool member;
                 if (!IsProcessInJob(process, job, out member) || !member) return true;
                 found = id;
+                if (focusOwner != IntPtr.Zero && IsWindowEnabled(window) && GetForegroundWindow() == focusOwner)
+                    SetForegroundWindow(window);
                 return false;
             } finally { CloseHandle(process); }
         }, IntPtr.Zero);
@@ -335,13 +417,17 @@ internal static class PineRunner
         return true;
     }
 
-    static int Run(string[] arguments, bool expectWindow, GameStorage storage, bool clipboardWrite = false) {
+    static int Run(string[] arguments, bool expectWindow, GameStorage storage, bool clipboardWrite = false, string install = null) {
         RequireStandardUser();
         var root = Path.GetFullPath(arguments[0]);
         var file = Path.GetFullPath(arguments[1]);
         CheckPlainPath(root);
         CheckPlainPath(file);
-        var readOnly = Path.Combine(root, "game") + Path.DirectorySeparatorChar;
+        if (install != null) {
+            install = Path.GetFullPath(install).TrimEnd(Path.DirectorySeparatorChar);
+            CheckInstalledTree(install, root);
+        }
+        var readOnly = (install ?? Path.Combine(root, "game")) + Path.DirectorySeparatorChar;
         var tools = Path.Combine(root, "tools") + Path.DirectorySeparatorChar;
         var scratch = Path.Combine(root, "scratch");
         var extracted = Path.Combine(scratch, "extracted") + Path.DirectorySeparatorChar;
@@ -355,6 +441,8 @@ internal static class PineRunner
             Array.IndexOf(new[] { "setup.exe", "install.exe", "applydreamm.exe" }, Path.GetFileName(file).ToLowerInvariant()) >= 0;
         if ((!setup && !runInGame && !runInTools && !runSetupExe) || !File.Exists(file) || !Directory.Exists(readOnly))
             throw new InvalidOperationException("Sandbox target is outside the staged game and tools folders.");
+        if (install != null && (!runInGame || !Path.GetExtension(file).Equals(".exe", StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("Choose a Windows executable inside the managed installation.");
         if (storage != null && (!expectWindow || (!runInGame && !runInTools)))
             throw new InvalidOperationException("Managed storage is available only for sandboxed play.");
         if (setup) {
@@ -373,6 +461,7 @@ internal static class PineRunner
         IntPtr sid = IntPtr.Zero, list = IntPtr.Zero, tokenData = IntPtr.Zero, environment = IntPtr.Zero, job = IntPtr.Zero;
         IntPtr handles = IntPtr.Zero, output = new IntPtr(-1), input = new IntPtr(-1), errorOutput = IntPtr.Zero;
         bool initialized = false, resumed = false;
+        bool installedGrant = false;
         Child child = new Child();
         Stopwatch stopping = null;
         string stopMarker = Path.Combine(root, "stop-requested");
@@ -402,12 +491,13 @@ internal static class PineRunner
                 if (runInGame) Directory.CreateDirectory(webview);
             }
             var identity = new SecurityIdentifier(sid);
-            Grant(readOnly, identity, storage == null ? FileSystemRights.ReadAndExecute : FileSystemRights.Modify);
-            if (Directory.Exists(tools)) Grant(tools, identity, FileSystemRights.ReadAndExecute);
-            Grant(scratch, identity, FileSystemRights.Modify);
+            SetGrant(readOnly, identity, install != null || storage == null ? FileSystemRights.ReadAndExecute : FileSystemRights.Modify);
+            installedGrant = install != null;
+            if (Directory.Exists(tools)) SetGrant(tools, identity, FileSystemRights.ReadAndExecute);
+            SetGrant(scratch, identity, FileSystemRights.Modify);
             LabelLow(windows, scratch);
             if (storage != null) {
-                LabelLow(windows, readOnly.TrimEnd(Path.DirectorySeparatorChar));
+                if (install == null) LabelLow(windows, readOnly.TrimEnd(Path.DirectorySeparatorChar));
                 int storageIssue = StorageCheck(storage, IntPtr.Zero, true);
                 if (storageIssue != 0) return storageIssue;
             }
@@ -464,18 +554,21 @@ internal static class PineRunner
             const uint flags = 0x00080000 | 0x400 | 0x08000000 | 4; // Extended startup, Unicode, no console window, suspended.
             Check(CreateProcessW(file, command, IntPtr.Zero, IntPtr.Zero, true, flags, environment, cwd, ref startup, out child),
                 "Create suspended sandbox process");
-            VerifyToken(child.Process, sid);
+            VerifyToken(child.Process, sid, installedGrant);
             Check(AssignProcessToJobObject(job, child.Process), "Assign isolated process tree");
             Check(ResumeThread(child.Thread) != uint.MaxValue, "Start verified sandbox process");
             resumed = true;
             Console.WriteLine("STARTED " + child.Id);
             if (expectWindow) {
                 var elapsed = Stopwatch.StartNew();
+                long rawHandle;
+                var focusOwner = Int64.TryParse(Environment.GetEnvironmentVariable("PINELAUNCHER_FOCUS_OWNER"), out rawHandle)
+                    ? new IntPtr(rawHandle) : IntPtr.Zero;
                 while (true) {
                     if (storage != null && StopRequested(stopMarker, job, ref stopping)) return 249;
                     int storageIssue = StorageCheck(storage, job, false);
                     if (storageIssue != 0) return storageIssue;
-                    int visible = FindVisibleWindow(job);
+                    int visible = FindVisibleWindow(job, focusOwner);
                     if (visible != 0) { Console.WriteLine("VISIBLE " + visible); break; }
                     if (!ActiveChildren(job)) {
                         storageIssue = StorageCheck(storage, job, true);
@@ -542,6 +635,11 @@ internal static class PineRunner
             if (tokenData != IntPtr.Zero) Marshal.FreeHGlobal(tokenData);
             if (initialized) DeleteProcThreadAttributeList(list);
             if (list != IntPtr.Zero) Marshal.FreeHGlobal(list);
+            if (installedGrant) {
+                var identity = new SecurityIdentifier(sid);
+                try { SetGrant(readOnly, identity, FileSystemRights.ReadAndExecute, true); }
+                catch (Exception error) { Console.Error.WriteLine("Could not remove the expired game access rule: " + error.Message); }
+            }
             if (sid != IntPtr.Zero) { FreeSid(sid); DeleteAppContainerProfile(profile); }
         }
     }
@@ -567,16 +665,17 @@ internal static class PineRunner
             if (args.Length == 3 && args[0] == "--stage") { Stage(args[1], args[2]); Console.WriteLine("STAGED"); return 0; }
             if (args.Length == 2 && args[0] == "--check-folder") { CheckFolder(args[1]); Console.WriteLine("VERIFIED"); return 0; }
             if (args.Length == 3 && args[0] == "--publish") { Publish(args[1], args[2]); Console.WriteLine("COPIED"); return 0; }
-            if (args.Length >= 6 && (args[0] == "--play-storage" || args[0] == "--play-storage-clipboard-write")) {
+            bool installed = args.Length == 7 && args[0] == "--play-installed";
+            if (installed || args.Length >= 6 && (args[0] == "--play-storage" || args[0] == "--play-storage-clipboard-write")) {
                 long limit;
                 if (!long.TryParse(args[1], out limit) || limit < 0 || (args[2] != "keep" && args[2] != "temporary"))
                     throw new ArgumentException("The game storage settings are invalid.");
                 if (args[3] != "-") CheckFolder(args[3]);
                 CheckFolder(args[4]);
-                var storage = new GameStorage(args[4], args[3], limit, args[2] == "keep");
-                var arguments = new string[args.Length - 4];
+                var storage = new GameStorage(args[4], args[3], limit, args[2] == "keep", !installed);
+                var arguments = new string[installed ? 2 : args.Length - 4];
                 Array.Copy(args, 4, arguments, 0, arguments.Length);
-                return Run(arguments, true, storage, args[0] == "--play-storage-clipboard-write");
+                return Run(arguments, true, storage, args[0] == "--play-storage-clipboard-write", installed ? args[6] : null);
             }
             bool expectWindow = args.Length > 0 && args[0] == "--window";
             if (expectWindow) {
