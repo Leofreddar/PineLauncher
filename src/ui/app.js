@@ -342,10 +342,10 @@ function libraryDownload() {
   const active = state.downloads.find(item => isCurrent(item) && !item.paused && item.phase !== 'queued');
   const finished = state.downloads.filter(item => item.phase === 'done')
     .sort((a, b) => (b.finishedAt ?? b.at) - (a.finishedAt ?? a.at))[0];
-  const visible = [active || finished].filter(Boolean);
+  const visible = [active, finished].filter(Boolean);
   return visible.length ? '<section class="library-download" aria-label="Downloads"><div class="downloads-heading">' +
     '<h2>Downloads</h2><button class="text-button" data-action="downloads">View all' + icon('chevron', 15) + '</button></div>' +
-    '<div class="download-list">' + visible.map(transferRow).join('') + '</div></section>' : '';
+    '<div class="download-list">' + visible.map(item => transferRow(item)).join('') + '</div></section>' : '';
 }
 
 function downloadsPage() {
