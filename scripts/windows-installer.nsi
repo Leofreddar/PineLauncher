@@ -6,10 +6,10 @@ OutFile "${SETUP_EXE}"
 InstallDir "$LOCALAPPDATA\Programs\PineLauncher"
 RequestExecutionLevel user
 SetCompressor /SOLID zlib
-VIProductVersion "1.0.0.0"
+VIProductVersion "1.0.1.0"
 VIAddVersionKey "ProductName" "PineLauncher"
 VIAddVersionKey "FileDescription" "PineLauncher Setup"
-VIAddVersionKey "FileVersion" "1.0.0"
+VIAddVersionKey "FileVersion" "1.0.1"
 VIAddVersionKey "LegalCopyright" "PineLauncher"
 
 !define MUI_ICON "${APP_ICON}"
@@ -29,7 +29,7 @@ Section "PineLauncher"
   StrCmp $INSTDIR "$LOCALAPPDATA\Programs\PineLauncher" 0 complete
   CreateShortcut "$SMPROGRAMS\PineLauncher.lnk" "$INSTDIR\PineLauncher.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PineLauncher" "DisplayName" "PineLauncher"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PineLauncher" "DisplayVersion" "1.0.0"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PineLauncher" "DisplayVersion" "1.0.1"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PineLauncher" "DisplayIcon" "$INSTDIR\PineLauncher.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PineLauncher" "UninstallString" '"$INSTDIR\Uninstall.exe"'
 complete:

@@ -53,7 +53,9 @@ function browserDownload({ source, start, referer, directory, space, report, con
   const blobHosts = new Set(source.config.browserBlobHosts || []);
   const completedSteps = new Set();
   const steps = source.browserSteps || [];
-  let state = 'Waiting for ' + source.displayName + '…';
+  const mirror = start.mirror || source.displayName;
+  const connection = 'Connecting to ' + mirror + '…';
+  let state = '';
   let inspecting = false;
   let active;
   let finished = false;
@@ -61,6 +63,7 @@ function browserDownload({ source, start, referer, directory, space, report, con
   let deadline;
   let unsubscribe;
   let verifying = false;
+  let received = 0;
 
   const address = value => httpAddress(value, site);
   const blobAddress = value => {
@@ -85,6 +88,7 @@ function browserDownload({ source, start, referer, directory, space, report, con
     else settle.resolve(parts);
   };
   const setStatus = (message, needsVerification = false) => {
+    if (message === state) return;
     state = message;
     report({ message, needsVerification });
   };
@@ -107,8 +111,18 @@ function browserDownload({ source, start, referer, directory, space, report, con
   };
   const startDeadline = () => {
     clearTimeout(deadline);
-    deadline = setTimeout(() => stop(verifying ? 'This mirror requires interaction. Choose it under Mirrors.' :
-      'The host did not offer an archive. Try again later.'), verifying ? start.interactive ? 180000 : 1000 : start.timeout || 70000);
+    if (control?.paused) return;
+    if (active) {
+      deadline = setTimeout(() => {
+        if (active.getState() === 'completed') return;
+        active.cancel();
+        stop(mirror + ' stopped sending data.');
+      }, 25000);
+      return;
+    }
+    const timeout = verifying ? 180000 : (!start.interactive && start.automaticTimeout) || start.timeout || 70000;
+    deadline = setTimeout(() => stop(verifying ? 'Host verification timed out.' :
+      'No archive link became available before the connection timed out.'), timeout);
   };
 
   session.setPermissionCheckHandler(() => false);
@@ -138,8 +152,6 @@ function browserDownload({ source, start, referer, directory, space, report, con
   contents.on('did-navigate', (_event, value) => {
     const url = address(value);
     if (start.interactive && url && pages.has(url.hostname) && !['/url-generator.php', '/get-url.php'].includes(url.pathname)) {
-      verifying = true;
-      startDeadline();
       win.show();
     }
   });
@@ -150,7 +162,7 @@ function browserDownload({ source, start, referer, directory, space, report, con
   });
   contents.on('render-process-gone', () => stop('The background download session ended. Try again.'));
   session.webRequest.onResponseStarted(details => {
-    if (!active && details.resourceType === 'mainFrame' && [404, 410].includes(details.statusCode)) {
+    if (!active && details.resourceType === 'mainFrame' && [404, 410, 429, 500, 502, 503, 504].includes(details.statusCode)) {
       stop('The download mirror returned HTTP ' + details.statusCode + '.');
     }
   });
@@ -187,7 +199,7 @@ function browserDownload({ source, start, referer, directory, space, report, con
     active = item;
     verifying = false;
     win.hide();
-    clearTimeout(deadline);
+    startDeadline();
     const partial = transfer.partial;
     let retries = 0;
     item.setSavePath(partial);
@@ -200,6 +212,11 @@ function browserDownload({ source, start, referer, directory, space, report, con
     });
     update();
     item.on('updated', (_event, status) => {
+      const current = item.getReceivedBytes();
+      if (current > received) {
+        received = current;
+        startDeadline();
+      }
       if (BigInt(item.getReceivedBytes()) * 2n > space) {
         stop('The transfer exceeded the available space for this archive.');
         return;
@@ -208,6 +225,8 @@ function browserDownload({ source, start, referer, directory, space, report, con
       if (status === 'interrupted' && !control?.paused && item.canResume() && retries++ < 2) item.resume();
     });
     item.once('done', async (_event, status) => {
+      if (finished) return;
+      clearTimeout(deadline);
       try {
         control?.signal.throwIfAborted();
         await checkpoint;
@@ -226,7 +245,7 @@ function browserDownload({ source, start, referer, directory, space, report, con
   });
 
   const poll = setInterval(async () => {
-    if (finished || active || control?.paused || inspecting || contents.isLoadingMainFrame()) return;
+    if (finished || active || control?.paused || inspecting) return;
     const url = address(contents.getURL());
     if (!url) return;
     const candidates = steps.map((step, index) => ({ ...step, index })).filter(step => !completedSteps.has(step.index) &&
@@ -234,7 +253,9 @@ function browserDownload({ source, start, referer, directory, space, report, con
     if (!candidates.length) return;
     inspecting = true;
     try {
-      const result = await contents.executeJavaScript(`((candidates) => {
+      const result = await contents.mainFrame.executeJavaScript(`((candidates, page) => {
+        if (location.href !== page) return {};
+        let cooldown;
         for (const step of candidates) {
           const challenge = step.challenge && document.querySelector(step.challenge);
           if (step.interactive || challenge && !document.querySelector(step.response)?.value) return { verification: true };
@@ -242,20 +263,28 @@ function browserDownload({ source, start, referer, directory, space, report, con
             button.textContent.trim() === step.text);
           const button = buttons.length === 1 && buttons[0];
           if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true' ||
-              step.visible && !button.getClientRects().length) continue;
+              step.visible && !button.getClientRects().length) {
+            if (step.cooldown && document.querySelector(step.cooldown)) {
+              const label = step.countdown && document.querySelector(step.countdown)?.textContent.trim();
+              const seconds = label && /(?:^|\\s)(\\d{1,3})$/.exec(label)?.[1];
+              cooldown = seconds ? Number(seconds) : null;
+            }
+            continue;
+          }
           if (step.path === '/url-generator.php' && button.href && button.protocol === 'magnet:') return { handoff: button.href };
           button.click();
           return { index: step.index };
         }
-        return {};
-      })(${JSON.stringify(candidates)})`);
+        return { cooldown };
+      })(${JSON.stringify(candidates)}, ${JSON.stringify(url.href)})`);
       if (finished || active) return;
       if (result.handoff && handoff(result.handoff)) return;
       if (Number.isInteger(result.index)) {
         verifying = false;
         completedSteps.add(result.index);
-        setStatus('Connecting to the download mirror…');
+        setStatus(connection);
       } else if (result.verification && !state.startsWith('Waiting for host verification')) {
+        if (!start.interactive) return stop('Host verification is required. Select this mirror to continue.');
         verifying = true;
         if (start.interactive) {
           win.show();
@@ -263,6 +292,9 @@ function browserDownload({ source, start, referer, directory, space, report, con
         }
         startDeadline();
         setStatus('Waiting for host verification…', true);
+      } else if (result.cooldown !== undefined) {
+        setStatus('Waiting for download cooldown on ' + mirror +
+          (result.cooldown === null ? '…' : ' (' + result.cooldown + 's)…'));
       }
     } catch { /* A navigation can replace the document before the timer checks it. */ }
     finally { inspecting = false; }
@@ -278,11 +310,12 @@ function browserDownload({ source, start, referer, directory, space, report, con
         active?.pause();
       } else if (active) {
         if (active.isPaused() || active.canResume()) active.resume();
+        startDeadline();
       } else startDeadline();
     });
     win.on('close', event => { if (!finished && verifying) { event.preventDefault(); win.hide(); } });
     win.once('closed', () => stop('The background download closed before completion.'));
-    setStatus(state);
+    setStatus(connection);
     if (handoff(start.url)) return;
     const request = { httpReferrer: referer };
     if (start.method === 'POST' && start.body) Object.assign(request, {

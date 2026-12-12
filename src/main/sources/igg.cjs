@@ -1,6 +1,6 @@
 const { source, anchors, attributes, imageSource, openGraphImage, bytesFromString, articleDetails, categories } = require('./resolver.cjs');
 const genres = { action: '/action-pcgames-2', horror: '/horror-pc-game-1', racing: '/racing-pc-game' };
-const priority = ['gofile', 'megaup.net', '1fichier', 'bowfile', 'sendcm', 'clicknupload', 'rapidgator', 'mega.nz', 'mixdrop'];
+const priority = ['gofile', 'bowfile', 'mega.nz', 'sendcm', 'megaup.net', 'clicknupload', '1fichier', 'rapidgator', 'mixdrop'];
 
 module.exports = (config, fetcher) => source(config, {
   sections: [['popular', 'Popular'], ['added', 'Recently Added'], ['action', 'Action'], ['horror', 'Horror'], ['racing', 'Racing']],
@@ -14,7 +14,8 @@ module.exports = (config, fetcher) => source(config, {
         if (!address || !number && !/^Download(?: here)?$/i.test(anchor.text)) return [];
         return [{ url: address, method: 'GET', number: number ? Number(number[1]) : 0, mirror: label,
           ...(label.toLowerCase() === 'mega.nz' ? { transfer: 'mega' } : {}),
-          timeout: /^1fichier$/i.test(label) ? 85000 : 50000 }];
+          timeout: /^1fichier$/i.test(label) ? 95000 : 50000,
+          automaticTimeout: /^1fichier$/i.test(label) ? 85000 : 22000 }];
       }).sort((a, b) => a.number - b.number);
       if (entries.length && new Set(entries.map(item => item.url.href)).size === entries.length &&
           entries.every((item, index) => item.number === (entries.length === 1 && !entries[0].number ? 0 : index + 1))) {
@@ -28,10 +29,12 @@ module.exports = (config, fetcher) => source(config, {
     return offers;
   },
   browserSteps: [
-    { path: '/url-generator.php', button: '#btn-download[href]:not(.disabled)' },
+    { path: '/url-generator.php', button: '#btn-download[href]:not(.disabled)',
+      cooldown: '#btn-download.disabled', countdown: '#countdown' },
     { host: 'pcgamestorrents.com', path: '/', button: 'a[href^="https://magnet.urlbluemedia.shop/url-generator.php"]' },
     { host: 'gofile.io', path: '/d/', button: 'button.btn-secondary', text: 'Download' },
-    { host: '1fichier.com', path: '/', button: '#f1 #dlw:not(:disabled)', text: 'Start download' },
+    { host: '1fichier.com', path: '/', button: '#f1 button#dlw:not(:disabled)', cooldown: '#f1 button#dlw:disabled',
+      countdown: '#f1 button#dlw' },
     { host: 'bowfile.com', path: '/', button: 'a.btn--primary[onclick^="triggerFreeDownload"]', text: 'DOWNLOAD FILE', visible: true },
     { host: 'bowfile.com', path: '/', button: 'button#dl', visible: true },
     { host: 'clicknupload.click', path: '/', button: 'form input#method_free[type=submit]' },
