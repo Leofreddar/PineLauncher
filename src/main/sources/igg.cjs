@@ -1,30 +1,54 @@
 const { source, anchors, attributes, imageSource, openGraphImage, bytesFromString, articleDetails, categories } = require('./resolver.cjs');
+const { gofile, onefichier, rapidgator, googleDrive } = require('./file-hosts.cjs');
+const { megaLink } = require('../mega-download.cjs');
 const genres = { action: '/action-pcgames-2', horror: '/horror-pc-game-1', racing: '/racing-pc-game' };
-const priority = ['gofile', 'bowfile', 'mega.nz', 'sendcm', 'megaup.net', 'clicknupload', '1fichier', 'rapidgator', 'mixdrop'];
+const priority = ['gofile', 'google drive', 'bowfile', 'mega.nz', 'sendcm', 'megaup.net', 'clicknupload', '1fichier', 'rapidgator', 'mixdrop'];
+const retired = /^(?:openload(?:\.co)?|(?:link )?go4up\b.*|multiup\b.*|owndrives|uptobox|uploaded)$/i;
 
 module.exports = (config, fetcher) => source(config, {
   sections: [['popular', 'Popular'], ['added', 'Recently Added'], ['action', 'Action'], ['horror', 'Horror'], ['racing', 'Racing']],
   torrentPages: [{ host: 'magnet.urlbluemedia.shop', paths: ['/url-generator.php', '/get-url.php'] }],
   simultaneousMirrors: ['GoFile'],
+  browserAvailability: [...gofile.availability, ...onefichier.availability, ...rapidgator.availability, ...googleDrive.availability,
+    { host: 'send.cm', path: '/', exact: true }],
+  browserArchivePaths: [...onefichier.archivePaths, ...googleDrive.archivePaths],
   browserOffers({ html, url }) {
     const groups = new Map();
-    for (const [, title, markup] of html.matchAll(/<p\b[^>]*>\s*<(?:b|strong)\b[^>]*>\s*Link ([\w. -]{1,35}):\s*<\/(?:b|strong)>([\s\S]*?)<\/p>/gi)) {
+    for (const [, title, markup] of html.matchAll(/<p\b[^>]*>\s*<(?:b|strong)\b[^>]*>\s*Link ([\w. ()-]{1,60}):\s*<\/(?:b|strong)>([\s\S]*?)<\/p>/gi)) {
       const label = title.trim();
+      if (retired.test(label)) continue;
       const entries = anchors(markup).flatMap(anchor => {
-        const address = url(anchor.href);
+        let address = url(anchor.href);
         const number = /^Part\s+(\d+)$/i.exec(anchor.text);
         if (!address || !number && !/^Download(?: here)?$/i.test(anchor.text)) return [];
+        if (googleDrive.hosts.includes(address.hostname)) address = googleDrive.direct(address);
+        if (!address) return [];
+        if (['mega.co.nz', 'mega.nz'].includes(address.hostname)) {
+          const share = megaLink(anchor.href.trim());
+          if (!share) return [];
+          address = new URL(share);
+        }
         return [{ url: address, method: 'GET', number: number ? Number(number[1]) : 0, mirror: label,
-          ...(label.toLowerCase() === 'mega.nz' ? { transfer: 'mega' } : {}),
+          ...(/^mega\.(?:co\.)?nz$/i.test(label) ? { transfer: 'mega' } : {}),
           timeout: /^1fichier$/i.test(label) ? 95000 : 50000,
           automaticTimeout: /^1fichier$/i.test(label) ? 85000 : 22000 }];
       }).sort((a, b) => a.number - b.number);
-      if (entries.length && new Set(entries.map(item => item.url.href)).size === entries.length &&
-          entries.every((item, index) => item.number === (entries.length === 1 && !entries[0].number ? 0 : index + 1))) {
-        groups.set(label.toLowerCase(), entries);
+      const single = entries.filter(item => !item.number).map(item => [item]);
+      const split = entries.filter(item => item.number > 0);
+      if (split.length && new Set(split.map(item => item.url.href)).size === split.length &&
+          split.every((item, index) => item.number === index + 1)) single.push(split);
+      if (single.length) {
+        const key = label.toLowerCase().replace(/^mega\.co\.nz$/, 'mega.nz');
+        groups.set(key, [...(groups.get(key) || []), ...single]);
       }
     }
-    const offers = [...new Set([...priority, ...groups.keys()])].map(key => groups.get(key)).filter(Boolean);
+    const seen = new Set();
+    const offers = [...new Set([...priority, ...groups.keys()])].flatMap(key => groups.get(key) || []).filter(offer => {
+      const signature = JSON.stringify(offer.map(part => part.url.href));
+      if (seen.has(signature)) return false;
+      seen.add(signature);
+      return true;
+    });
     const torrent = anchors(html).find(link => /\bTorrent Link$/i.test(link.text) &&
       url(link.href)?.hostname === 'pcgamestorrents.com' && /\.html$/i.test(url(link.href).pathname));
     if (torrent) offers.unshift([{ url: url(torrent.href), method: 'GET', mirror: 'Torrent', transfer: 'torrent',
@@ -32,14 +56,16 @@ module.exports = (config, fetcher) => source(config, {
     return offers;
   },
   browserSteps: [
-    { path: '/url-generator.php', button: '#btn-download[href]:not(.disabled)',
+    { host: 'bluemediafiles.com', path: '/url-generator.php', button: '#btn-download[href]:not(.disabled)',
+      cooldown: '#btn-download.disabled', countdown: '#countdown' },
+    { host: 'magnet.urlbluemedia.shop', path: '/url-generator.php', button: '#btn-download[href]:not(.disabled)',
       cooldown: '#btn-download.disabled', countdown: '#countdown' },
     { host: 'pcgamestorrents.com', path: '/', button: 'a[href^="https://magnet.urlbluemedia.shop/url-generator.php"]',
       follow: { host: 'magnet.urlbluemedia.shop', path: '/url-generator.php' } },
     { host: 'magnet.urlbluemedia.shop', path: '/get-url.php', button: 'a[href^="magnet:?"]' },
-    { host: 'gofile.io', path: '/d/', button: 'button.btn-secondary', text: 'Download' },
-    { host: '1fichier.com', path: '/', button: '#f1 button#dlw:not(:disabled)', cooldown: '#f1 button#dlw:disabled',
-      countdown: '#f1 button#dlw' },
+    ...gofile.steps,
+    ...onefichier.steps,
+    ...googleDrive.steps,
     { host: 'bowfile.com', path: '/', button: 'a.btn--primary[onclick^="triggerFreeDownload"]', text: 'DOWNLOAD FILE', visible: true },
     { host: 'bowfile.com', path: '/', button: 'button#dl', visible: true },
     { host: 'clicknupload.click', path: '/', button: 'form input#method_free[type=submit]' },

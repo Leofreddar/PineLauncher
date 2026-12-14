@@ -68,6 +68,12 @@ class GameStorage {
     return current;
   }
 
+  async recovery(game) {
+    const backup = await this.#generation(await this.folder(game), 'recovery');
+    if (backup) await this.verify(backup);
+    return backup;
+  }
+
   async expand(game, previous, unlimited) {
     const folder = await this.folder(game);
     const actual = await this.getLimit(folder);
@@ -78,8 +84,8 @@ class GameStorage {
     return value;
   }
 
-  async #generation(folder) {
-    const name = await fileText(path.join(folder, 'current'), '');
+  async #generation(folder, pointer = 'current') {
+    const name = await fileText(path.join(folder, pointer), '');
     if (!name) return '';
     if (!generationName.test(name)) throw new Error('The game storage snapshot could not be verified.');
     return path.join(folder, name);
@@ -134,19 +140,27 @@ class GameStorage {
     await this.#removeRetired(snapshot);
   }
 
-  publish(lease, captured) { return this.#locked(() => this.#publish(lease, captured)); }
+  publish(lease, captured, forcedSave = false) { return this.#locked(() => this.#publish(lease, captured, forcedSave)); }
 
-  async #publish(lease, captured) {
+  async #publish(lease, captured, forcedSave) {
     if (!lease.keep) return;
     const name = 'save-' + randomUUID();
     const generation = path.join(lease.folder, name);
+    const recovery = await this.#generation(lease.folder, 'recovery');
     await fs.rename(captured, generation);
-    try { await replace(path.join(lease.folder, 'current'), name); }
+    try {
+      if (forcedSave && lease.current) await replace(path.join(lease.folder, 'recovery'), path.basename(lease.current));
+      await replace(path.join(lease.folder, 'current'), name);
+    }
     catch (error) {
       await fs.rm(generation, { recursive: true, force: true }).catch(() => {});
       throw error;
     }
-    if (lease.current) this.#retired.add(lease.current);
+    if (!forcedSave && lease.current && lease.current !== recovery) this.#retired.add(lease.current);
+    if (forcedSave && lease.current && recovery && recovery !== lease.current) {
+      this.#retired.add(recovery);
+      await this.#removeRetired(recovery);
+    }
   }
 
   release(lease) { return this.#locked(() => this.#release(lease)); }

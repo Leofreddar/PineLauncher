@@ -9,7 +9,6 @@ const modal = document.querySelector('#modal');
 const approval = document.querySelector('#approval');
 const toast = document.querySelector('#toast');
 const viewer = document.querySelector('#viewer');
-const tooltip = document.querySelector('#game-tip');
 const menu = document.querySelector('#game-menu');
 document.querySelector('#search-icon').innerHTML = icon('search', 16);
 document.querySelector('#clear-search').innerHTML = icon('close', 13);
@@ -18,7 +17,7 @@ settingsButton.innerHTML = icon('settings', 18);
 const state = {
   tab: 'library', view: 'tab', id: '', collection: '', query: '', detailBack: null,
   library: { local: [], saved: [], sections: [] }, store: new Map(), shelves: new Map(),
-  results: null, request: 0, feedback: null, launches: new Map(), draft: null,
+  results: null, request: 0, feedback: null, launches: new Map(), preferencesMigrations: new Map(), draft: null,
   filters: { providers: [], genre: '', maxBytes: 0 },
   tabs: new Map(),
   history: [], forward: [], downloads: [], running: new Map(), installLocation: null, pendingDownload: null, viewer: null
@@ -29,7 +28,6 @@ primary.innerHTML = navItems.map(([tab, label, glyph]) =>
 const navButtons = [...primary.querySelectorAll('button'), settingsButton];
 let toastTimer;
 let searchTimer;
-let tipTimer;
 let rateTimer;
 let transferFrame;
 let dragTarget;
@@ -48,6 +46,10 @@ function button(label, glyph, action, style = '', id = '', disabled = false) {
 function iconButton(label, glyph, action, id) {
   return '<button class="button ghost compact icon-button" data-action="' + action + '" data-id="' + escape(id) +
     '" aria-label="' + escape(label) + '" title="' + escape(label) + '">' + icon(glyph, 15) + '</button>';
+}
+
+function dialogClose(action = 'close') {
+  return '<button type="button" class="modal-close" data-action="' + action + '" aria-label="Close dialog">' + icon('close') + '</button>';
 }
 
 async function invoke(name, ...args) {
@@ -71,7 +73,8 @@ function find(id) {
 }
 
 function coverSrc(game) {
-  return artworkSrc(game, game.cover) || (game.catalogCover && 'store-art?src=' + encodeURIComponent(game.catalogCover));
+  return artworkSrc(game, game.cover) || (game.catalogCover && 'store-art?src=' + encodeURIComponent(game.catalogCover)) ||
+    (game.coverLookup && 'lookup-art?id=' + encodeURIComponent(game.id));
 }
 
 function artworkSrc(game, source) {
@@ -90,8 +93,9 @@ function gameImage(sources, glyph, size, attrs = '') {
 }
 
 function tileIcon(game, lazy = false) {
-  const sources = game.origin === 'local' ? [game.cover, game.icon, game.screenshots?.[0], coverSrc(game)] :
-    [game.icon, game.cover, game.screenshots?.[0]].map(source => artworkSrc(game, source));
+  const sources = game.origin === 'local' ? [game.cover, game.icon,
+    game.catalogIcon && 'store-art?src=' + encodeURIComponent(game.catalogIcon), coverSrc(game), game.screenshots?.[0]] :
+    [...[game.icon, game.cover, game.screenshots?.[0]].map(source => artworkSrc(game, source)), coverSrc(game)];
   return '<span class="tile-icon ' + (game.origin === 'local' ? '' : 'online') + '">' +
     gameImage(sources, 'games', 25, lazy ? 'loading="lazy"' : '') + '</span>';
 }
@@ -110,6 +114,18 @@ function loading(text) {
   return '<div class="loading" role="status"><span class="spinner">' + icon('spinner', 15) + '</span>' + escape(text) + '</div>';
 }
 
+function libraryStatus(session, provider) {
+  if (!session) return provider || '';
+  if (session.stopping) return 'Stopping…';
+  return session.ready ? 'Running' : 'Starting · ' + (session.percent || 0) + '%';
+}
+
+function libraryStop(session, id) {
+  return '<button class="button ghost icon-button library-stop" data-action="stop" data-id="' + escape(id) +
+    '" aria-label="' + (session.stopping ? 'Stopping' : 'Stop') + '"' + (session.stopping ? ' disabled' : '') +
+    '>' + icon('stop', 15) + '</button>';
+}
+
 function libraryPage() {
   const categories = state.library.categories || [];
   const groups = new Map([...categories.map(category => [category.id, []]), ['', []]]);
@@ -125,15 +141,41 @@ function libraryPage() {
   if (!games.length && !categories.length) return heading + notices;
   return heading + notices + [...categories, {id:'', title:categories.length ? 'Uncategorized' : ''}].map(category => {
     const cards = groups.get(category.id)
-      .map(game => '<button class="library-card" draggable="true" data-action="detail" data-id="' +
-        escape(game.id) + '" data-tooltip="' + escape(game.title) + '">' + tileIcon(game, true) +
-        '<span class="library-name"><span class="name">' + escape(game.title) + '</span>' +
-        (game.provider ? '<small>' + escape(game.provider) + '</small>' : '') + '</span></button>').join('');
+      .map(game => {
+        const session = state.running.get(game.id);
+        const status = libraryStatus(session, game.provider);
+        return '<div class="library-entry' + (session ? ' library-entry-active' : '') + '"><button class="library-card" draggable="true" data-action="detail" data-id="' +
+          escape(game.id) + '" data-game-title="' + escape(game.title) + '">' + tileIcon(game, true) +
+          '<span class="library-name"><span class="name">' + escape(game.title) + '</span>' +
+          '<small' + (status ? '' : ' hidden') + '>' + escape(status) + '</small></span></button>' +
+          (session ? libraryStop(session, game.id) : '') + '</div>';
+      }).join('');
     const title = category.title ? '<div class="category-heading"><h2>' + (category.icon ? icon(category.icon) : '') +
       escape(category.title) + '</h2>' + (category.id ? button('Edit', '', 'category-edit', 'ghost compact', category.id) : '') + '</div>' : '';
     return '<section class="library-group" data-category="' + escape(category.id) + '">' + title +
       '<div class="library-grid">' + cards + '</div></section>';
   }).join('');
+}
+
+function updateLibrarySessions(previous) {
+  for (const card of main.querySelectorAll('.library-card')) {
+    const id = card.dataset.id;
+    const session = state.running.get(id);
+    if (!session && !previous.has(id)) continue;
+    const entry = card.parentElement;
+    const status = card.querySelector('.library-name small');
+    const text = libraryStatus(session, find(id)?.provider);
+    if (status.textContent !== text) status.textContent = text;
+    status.hidden = !text;
+    entry.classList.toggle('library-entry-active', Boolean(session));
+    const stop = entry.querySelector('.library-stop');
+    if (!session) stop?.remove();
+    else if (!stop) entry.insertAdjacentHTML('beforeend', libraryStop(session, id));
+    else {
+      stop.disabled = session.stopping;
+      stop.setAttribute('aria-label', session.stopping ? 'Stopping' : 'Stop');
+    }
+  }
 }
 
 function filterLibrary() {
@@ -142,8 +184,8 @@ function filterLibrary() {
   for (const group of main.querySelectorAll('.library-group')) {
     let visible = false;
     for (const card of group.querySelectorAll('.library-card')) {
-      const hide = Boolean(query) && !card.dataset.tooltip.toLowerCase().includes(query);
-      if (card.hidden !== hide) card.hidden = hide;
+      const hide = Boolean(query) && !card.dataset.gameTitle.toLowerCase().includes(query);
+      card.parentElement.hidden = hide;
       if (!hide) visible = true;
     }
     group.hidden = Boolean(query) && !visible;
@@ -156,7 +198,7 @@ function filterLibrary() {
 
 function cardMarkup(games) {
   return games.map(game => {
-    return '<button class="card' + (game.origin === 'web' ? ' card-web' : '') + '" data-action="detail" data-id="' + escape(game.id) + '" data-tooltip="' + escape(game.title) +
+    return '<button class="card' + (game.origin === 'web' ? ' card-web' : '') + '" data-action="detail" data-id="' + escape(game.id) +
     '"><span class="cover">' + gameImage([coverSrc(game), artworkSrc(game, game.screenshots?.[0])], 'games', 25, 'loading="lazy"') +
       (game.provider ? '<span class="provider-badge">' + escape(game.provider) + '</span>' : '') +
       '</span><span class="name">' + escape(game.title) + '</span></button>';
@@ -210,7 +252,7 @@ function showFilters() {
   const options = (values, chosen) => values.map(([value, name]) => '<option value="' + escape(value) + '"' +
     (value === chosen ? ' selected' : '') + '>' + escape(name) + '</option>').join('');
   const sources = state.library.providers || [];
-  modal.innerHTML = '<h2 id="modal-heading">Search filters</h2><form id="browse-filter-form" class="browse-filter-form">' +
+  modal.innerHTML = dialogClose() + '<h2 id="modal-heading">Search filters</h2><form id="browse-filter-form" class="browse-filter-form">' +
     (state.view === 'collection' ? '' : '<label>Category<select name="genre">' + options([['', 'Any category'], ...browseGenres], filters.genre) + '</select></label>') +
     '<label>Download size<select name="size">' + options([[0, 'Any size'], ...[1, 5, 10, 25, 50, 100].map(gb => [gb * 1000 ** 3,
       'Up to ' + gb + ' GB'])], filters.maxBytes) + '</select></label>' +
@@ -220,6 +262,7 @@ function showFilters() {
     '<div class="modal-actions">' + button('Clear filters', '', 'clear-filters', 'ghost') + '<button class="button primary-button" type="submit">Apply filters</button></div></form>';
   modal.querySelector('[data-action="clear-filters"]').type = 'button';
   modal.showModal();
+  modal.querySelector('select').focus();
 }
 
 function applyFilters(filters) {
@@ -259,6 +302,10 @@ function transferProgress(transfer, detailed = false) {
 }
 
 function transferDisplay(transfer, detailed) {
+  if (Number.isInteger(transfer.operationPercent) && ['checking', 'extracting'].includes(transfer.phase)) {
+    return { text: (transfer.message || downloadPhases[transfer.phase]) + ' · ' + transfer.operationPercent + '%',
+      meter: true, percent: transfer.operationPercent };
+  }
   const progress = transfer.progress;
   if (progress && !progress.message) {
     const total = progress.overallTotal;
@@ -266,8 +313,10 @@ function transferDisplay(transfer, detailed) {
     const hasRate = !transfer.paused && Date.now() < progress.validUntil;
     const speed = hasRate ? ' · ' + formatBytes(progress.rate) + '/s' : '';
     const eta = hasRate && progress.eta ? ' · ETA ' + etaText(progress.eta) : '';
+    const peers = detailed && !transfer.paused && progress.peers > 0 ?
+      ' · ' + progress.peers + (progress.peers === 1 ? ' peer' : ' peers') : '';
     return { text: (transfer.paused ? 'Paused · ' : '') + transferBytes(progress.overallBytes, total) +
-      (percent === null ? '' : ' · ' + percent + '%') + speed + eta, meter: true, percent,
+      (percent === null ? '' : ' · ' + percent + '%') + speed + eta + peers, meter: true, percent,
       expires: hasRate ? progress.validUntil : 0 };
   }
   const message = transfer.paused ? 'Paused' : transfer.phase === 'failed' && transfer.setup && !detailed ? 'Setup failed' :
@@ -313,10 +362,11 @@ function transferPrimary(item) {
 function transferActions(item, history = false) {
   const primary = transferPrimary(item);
   if (item.canCancel) {
+    const start = history && item.phase === 'queued' ? button('Start now', 'play', 'download-start-now', 'ghost compact', item.game.id) : '';
     const queue = history && ['connecting', 'downloading'].includes(item.phase) &&
       state.downloads.some(other => other !== item && isCurrent(other) && !other.paused) ?
       iconButton('Move to queue', 'down', 'download-requeue', item.game.id) : '';
-    return primary + queue + iconButton('Cancel download', 'stop', 'download-cancel', item.game.id);
+    return start + primary + queue + iconButton('Cancel download', 'stop', 'download-cancel', item.game.id);
   }
   if (history && item.canUninstall) return primary + iconButton('Uninstall', 'eject', 'library-uninstall', item.game.id);
   if (history && item.canClear) return primary + iconButton('Clear from downloads', 'close', 'download-clear', item.game.id);
@@ -339,10 +389,9 @@ function transferRow(item, queued = false) {
 }
 
 function libraryDownload() {
-  const active = state.downloads.find(item => isCurrent(item) && !item.paused && item.phase !== 'queued');
-  const finished = state.downloads.filter(item => item.phase === 'done')
-    .sort((a, b) => (b.finishedAt ?? b.at) - (a.finishedAt ?? a.at))[0];
-  const visible = [active, finished].filter(Boolean);
+  const active = state.downloads.filter(item => isCurrent(item) && !item.paused && item.phase !== 'queued');
+  const visible = active.length ? active : state.downloads.filter(item => item.phase === 'done')
+    .sort((a, b) => (b.finishedAt ?? b.at) - (a.finishedAt ?? a.at)).slice(0, 1);
   return visible.length ? '<section class="library-download" aria-label="Downloads"><div class="downloads-heading">' +
     '<h2>Downloads</h2><button class="text-button" data-action="downloads">View all' + icon('chevron', 15) + '</button></div>' +
     '<div class="download-list">' + visible.map(item => transferRow(item)).join('') + '</div></section>' : '';
@@ -354,15 +403,16 @@ function downloadsPage() {
   const current = items.filter(item => isCurrent(item) && item.phase !== 'queued');
   const queued = items.filter(item => item.phase === 'queued').sort((a, b) => (a.queueOrder ?? a.at) - (b.queueOrder ?? b.at));
   const recent = items.filter(item => !isCurrent(item));
-  const group = (title, records, drag = false) => records.length ? '<section class="downloads-group"><h2>' + title + '</h2>' +
-    '<div class="download-list">' + records.map(item => transferRow(item, drag)).join('') + '</div></section>' : '';
+  const group = (title, records, drag = false, actions = '') => records.length ? '<section class="downloads-group"><div class="downloads-heading"><h2>' + title +
+    '</h2>' + actions + '</div><div class="download-list">' + records.map(item => transferRow(item, drag)).join('') + '</div></section>' : '';
   return header('', button('Install location', 'folder', 'install-location', 'ghost')) +
-    (items.length ? group('Current', current) + group('Queue', queued, true) + group('Recent', recent) :
+    (items.length ? group('Current', current) + group('Queue', queued, true) + group('Recent', recent, false,
+      recent.some(item => item.canClear) ? '<button class="text-button" data-action="download-clear-recent">' + icon('close', 14) + 'Clear recent</button>' : '') :
     empty(state.query ? 'No matching downloads' : 'No downloads yet', 'download'));
 }
 
 function settingsPage() {
-  const { theme, motion, updates, hour, keepAwake } = state.preferences;
+  const { theme, motion, updates, hour, keepAwake, downloadProxies } = state.preferences;
   const options = (values, chosen) => values.map(([value, name]) => '<option value="' + value + '"' +
     (value === chosen ? ' selected' : '') + '>' + name + '</option>').join('');
   return '<div class="settings-layout"><form id="settings-form" class="browse-filter-form">' +
@@ -373,7 +423,10 @@ function settingsPage() {
     '</select></label><label class="schedule-hour"' + (updates === 'scheduled' ? '' : ' hidden') + '>Start hour<select name="hour">' +
     options(Array.from({ length: 24 }, (_, i) => [i, String(i).padStart(2, '0') + ':00']), hour) + '</select></label>' +
     '<label class="settings-check"><input type="checkbox" name="keepAwake"' + (keepAwake ? ' checked' : '') +
-    '>Keep the computer awake during downloads</label><button class="button primary-button" type="submit">Save settings</button></form><section class="browse-filter-form">' +
+    '>Keep the computer awake during downloads</label><h2>Download network</h2>' +
+    '<label>Fallback proxies<textarea rows="3" maxlength="750" name="downloadProxies" spellcheck="false">' +
+    escape((downloadProxies || []).join('\n')) + '</textarea><small>One trusted HTTP or HTTPS proxy per line.</small></label>' +
+    '<button class="button primary-button" type="submit">Save settings</button></form><section class="browse-filter-form">' +
     button('Check for game updates', 'update', 'check-updates', 'ghost') + '<h2>PineLauncher updates</h2>' +
     button(state.launcherUpdate ? 'Download ' + state.launcherUpdate : 'Check for launcher updates', 'update',
       state.launcherUpdate ? 'open-launcher-update' : 'check-launcher-update', 'ghost') +
@@ -398,12 +451,14 @@ function details(game) {
   const transfer = transferFor(game);
   const restorable = state.library.restorable?.includes(game.id);
   const canDownload = !local && game.origin !== 'steam' && Boolean(game.page);
+  const canStartDownload = canDownload && game.downloadable !== false;
   const downloadAction = linked || !local && hasLibraryInstall(transfer) ?
     button('View in Library', 'library', 'download-open', 'primary-button', game.id) :
     canDownload && transfer && (isCurrent(transfer) || transfer.setup || transfer.extracted || transfer.archiveReceived) ? transferActions(transfer) :
-    canDownload && !restorable ? button(downloadLabel(game, transfer), 'download', 'download', 'primary-button', game.id) : '';
+    canStartDownload && !restorable ? button(downloadLabel(game, transfer), 'download', 'download', 'primary-button', game.id) : '';
   const actions = local ? game.installed && !game.launchBlocked ?
-    (running ? button(running.stopping ? 'Stopping…' : 'Stop', 'stop', 'stop', 'primary-button', game.id, running.stopping) :
+    (running ? button(running.stopping ? 'Stopping…' : running.ready ? 'Stop' : 'Starting · ' + (running.percent || 0) + '%',
+      'stop', 'stop', 'primary-button', game.id, running.stopping) :
       button('Play', 'play', 'play', 'primary-button', game.id)) :
     button(game.launchBlocked ? 'Import a game' : 'Locate executable', 'folder', game.launchBlocked ? 'import' : 'library-relocate', 'primary-button', game.id) :
     linked ? '' : button(saved ? 'Remove from Library' : 'Add to Library', saved ? 'check' : 'plus', saved ? 'remove' : 'save', 'ghost', game.id);
@@ -411,7 +466,7 @@ function details(game) {
   const info = game.launchBlocked ? '<p class="feedback">This entry points to PineLauncher.exe. Import the game’s own executable from its installation folder.</p>' :
     state.feedback?.id === game.id ? '<div class="feedback' + (state.feedback.ok ? ' ok' : '') +
       '" role="status">' + escape(state.feedback.text) + '</div>' : savedNotice ? '<p class="feedback">' + escape(savedNotice) + '</p>' : '';
-  const cover = coverSrc(game);
+  const cover = game.cover || game.catalogCover ? coverSrc(game) : '';
   const screenshots = game.screenshots?.length ? '<section class="detail-section"><h2>Screenshots</h2><div class="screenshots">' +
     game.screenshots.map((src, index) => '<button data-action="show-shot" data-id="' + index +
       '" aria-label="View screenshot ' + (index + 1) + '">' + image(screenshotSrc(game, src), 'loading="lazy"') + '</button>')
@@ -420,20 +475,26 @@ function details(game) {
   const mirrors = canDownload && !linked && !restorable && game.mirrors?.length && (!transfer ||
     (['failed', 'cancelled'].includes(transfer.phase) && !transfer.setup && !transfer.extracted)) ?
     button('Mirrors', 'external', 'select-mirror', 'ghost', game.id) : '';
-  const queue = canDownload && !linked && !restorable && state.downloads.some(isCurrent) &&
+  const queue = canStartDownload && !linked && !restorable && state.downloads.some(isCurrent) &&
     (!transfer || ['failed', 'cancelled'].includes(transfer.phase) && !transfer.archiveReceived) ?
     button('Add to queue', 'download', 'queue-download', 'ghost', game.id) : '';
   const editor = local || saved && transfer?.canUninstall ? '<button class="button ghost icon-button" data-action="library-edit" data-id="' + escape(game.id) +
     '" aria-label="Game options" title="Game options">' + icon('more', 18) + '</button>' : '';
   const activity = transfer ? '<div class="feedback' + (transfer.phase === 'failed' ? '' : ' ok') +
     '" data-transfer="' + escape(transfer.game.id) + '" data-detailed="true">' + transferProgress(transfer, true) + '</div>' : '';
+  const migration = state.preferencesMigrations.get(game.id);
+  const preferences = migration ? '<div class="feedback"><p>This game needs its older Windows preferences. PineLauncher keeps a backup when it moves them into game storage.</p>' +
+    button(running ? 'Move preferences and restart' : 'Move preferences and play', 'folder', 'migrate-preferences', '', game.id,
+      Boolean(running?.stopping)) + '</div>' : '';
   return '<div class="detail-content">' + (provider ? '<p class="detail-provider">' + escape(provider) + '</p>' : '') +
     '<div class="detail-lead">' + tileIcon(game) + '<h1>' + escape(game.title) + '</h1></div><div class="detail-actions">' +
     (local ? actions + editor + downloadAction : downloadAction + queue + mirrors + actions + editor) +
     button('Share', 'share', 'share', 'ghost', game.id) +
-    (!local && game.sourceLink !== false ? '<button class="text-button" data-action="store" data-id="' + escape(game.id) + '">Source' + icon('external', 13) + '</button>' : '') +
-    '</div>' + info + activity +
+    (!local ? '<button class="text-button" data-action="store" data-id="' + escape(game.id) + '">Source' +
+      icon('external', 13) + '</button>' : '') +
+    '</div>' + info + preferences + activity +
     (cover ? image(cover, 'class="detail-hero"') : '') +
+    (game.metadataProvider ? '<p class="detail-provider">Game details from ' + escape(game.metadataProvider) + '</p>' : '') +
     (game.description ? '<section class="detail-section"><h2>Overview</h2><p>' + escape(game.description) + '</p></section>' : '') +
     screenshots + (game.requirements ? '<section class="detail-section"><h2>System Requirements</h2><p class="requirements">' +
       escape(game.requirements) + '</p></section>' : '') + '</div>';
@@ -445,7 +506,6 @@ function renderPage(reset = true, animate = false) {
   const previous = scroll && [...main.querySelectorAll('.card')].find(card => card.getBoundingClientRect().bottom > viewTop);
   const anchor = previous && { offset: previous.getBoundingClientRect().top, id: previous.dataset.id,
     shelf: previous.closest('section')?.getAttribute('aria-label') };
-  tooltip.hidden = true;
   const game = state.view === 'detail' ? find(state.id) : null;
   const showBack = Boolean(game || state.tab === 'browse' && state.view === 'collection');
   if (showBack && backbar.hidden) {
@@ -687,8 +747,7 @@ function announce(text, error = false) {
 
 function showInstallLocation() {
   const { folder, recommended } = state.installLocation;
-  modal.innerHTML = '<button class="modal-close" data-action="close" aria-label="Close dialog">' + icon('close') +
-    '</button><h2 id="modal-heading">Game install location</h2><p class="launch-note">' +
+  modal.innerHTML = dialogClose() + '<h2 id="modal-heading">Game install location</h2><p class="launch-note">' +
     (folder ? 'New games will be installed here. Existing installs stay where they are.' :
       'Choose a folder for installed games. PineLauncher will check that it can write there.') +
     '</p><label class="form-label">Current choice</label><span class="chosen" title="' + escape(folder || recommended) + '">' +
@@ -701,8 +760,7 @@ function showInstallLocation() {
 
 function showImport(draft = null) {
   state.draft = draft;
-  modal.innerHTML = '<button class="modal-close" data-action="close" aria-label="Close dialog">' + icon('close') +
-    '</button><h2 id="modal-heading">Import a game</h2><form id="import-form">' +
+  modal.innerHTML = dialogClose() + '<h2 id="modal-heading">Import a game</h2><form id="import-form">' +
     '<label class="form-label" for="game-target">Executable or disc image</label><div class="field-row"><input id="game-target" class="field" ' +
     'value="' + escape(draft?.target) + '" placeholder="Paste an executable or image path" spellcheck="false" autocomplete="off">' +
     button(draft ? 'Change' : 'Choose file', 'folder', 'pick-executable') + '</div>' +
@@ -710,7 +768,8 @@ function showImport(draft = null) {
     (draft ? '' : 'disabled ') + 'value="' + escape(draft?.title) + '" placeholder="Game title">' +
     (draft?.disc ? '<p class="launch-note">Setup runs inside AppContainer.</p>' :
     '<span class="form-label">Game folder</span><div class="field-row"><span class="chosen" title="' + escape(draft?.root) +
-    '">' + escape(draft?.root || 'The executable’s folder') + '</span>' + button('Change folder', '', 'pick-folder', '', '', !draft) +
+    '">' + escape(draft?.singleFile ? 'Executable only' : draft?.root || 'The executable’s folder') + '</span>' +
+    button('Include game folder', '', 'pick-folder', '', '', !draft) +
     '</div>') +
     '<span class="form-label">Cover artwork (optional)</span><div class="field-row">' +
     (draft?.art ? '<img class="art-preview" src="' + escape(draft.art.preview) + '" alt="Artwork preview">' : '') +
@@ -724,23 +783,25 @@ function showImport(draft = null) {
   target.addEventListener('input', () => {
     modal.querySelector('[type=submit]').disabled = !target.value.trim();
   });
+  if (!draft) target.focus();
 }
 
 function showTextEdit(id, field) {
   const game = find(id);
   const title = { title: 'Rename game', description: 'Set description', requirements: 'Edit requirements' }[field];
-  const input = field === 'title' ? '<input class="field" aria-label="Game title" required maxlength="100" value="' +
-    escape(game.title) + '">' : '<textarea aria-label="' + title + '" spellcheck="true" rows="8" maxlength="8000">' +
+  const input = field === 'title' ? '<input class="field" name="value" aria-label="Game title" required maxlength="100" value="' +
+    escape(game.title) + '">' : '<textarea name="value" aria-label="' + title + '" spellcheck="true" rows="8" maxlength="8000">' +
     escape(game[field]) + '</textarea>';
-  modal.innerHTML = '<h2 id="modal-heading">' + title + '</h2><form id="library-edit-form" data-id="' + escape(id) +
+  modal.innerHTML = dialogClose() + '<h2 id="modal-heading">' + title + '</h2><form id="library-edit-form" data-id="' + escape(id) +
     '" data-field="' + field + '">' + input + '<div class="modal-note" role="status" hidden></div><div class="modal-actions">' +
     button('Cancel', '', 'close', 'ghost') + '<button type="submit" class="button primary-button">Save</button></div></form>';
   modal.showModal();
+  modal.querySelector('input, textarea').focus();
 }
 
 function showCategory(id = '') {
   const item = (state.library.categories || []).find(category => category.id === id);
-  modal.innerHTML = '<h2 id="modal-heading">' + (item ? 'Edit category' : 'New category') +
+  modal.innerHTML = dialogClose() + '<h2 id="modal-heading">' + (item ? 'Edit category' : 'New category') +
     '</h2><form id="category-form" data-id="' + escape(id) + '" data-icon="' + escape(item?.icon || 'games') +
     '"><label class="form-label" for="category-name">Name</label><input id="category-name" class="field" required maxlength="70" value="' +
     escape(item?.title) + '"><label class="form-label" for="icon-search">Icon</label><input id="icon-search" class="field" placeholder="Search icons">' +
@@ -760,6 +821,7 @@ function showCategory(id = '') {
   filter.addEventListener('input', drawIcons);
   drawIcons();
   modal.showModal();
+  modal.querySelector('#category-name').focus();
 }
 
 const menuActions = [
@@ -773,7 +835,6 @@ const menuActions = [
 
 function gameMenu(game) {
   if (game.origin === 'local') return [
-    ...(game.installed && game.uninstallable && /\.exe$/i.test(game.target || '') ? [['Play without a copy', 'play-readonly', 'play']] : []),
     ...menuActions.filter(([, action]) => action !== 'library-uninstall' || (game.installed && game.uninstallable))
   ];
   return [['Open game', 'detail', 'library'], ['Remove from Library', 'library-remove', 'trash'],
@@ -782,7 +843,7 @@ function gameMenu(game) {
 }
 
 function drawApproval(title, description, actions, pathname) {
-  approval.innerHTML = '<h2 id="approval-heading">' + escape(title) + '</h2><p class="approval-copy">' +
+  approval.innerHTML = dialogClose('approval-dismiss') + '<h2 id="approval-heading">' + escape(title) + '</h2><p class="approval-copy">' +
     escape(description) + '</p>' + (pathname ? '<p class="chosen approval-path">' + escape(pathname) + '</p>' : '') +
     '<div class="modal-note" role="status" hidden></div><div class="modal-actions">' + actions + '</div>';
   if (!approval.open) approval.showModal();
@@ -800,7 +861,8 @@ function showStorage(status, unlimited = false) {
   }
   const text = status.used ? status.title + ' used ' + (status.used / 1e9).toFixed(2) + ' GB and the session stopped. Your last completed save is available.' :
     status.title + ' can use ' + (status.limit ? status.limit + ' GB' : 'unlimited space') + ' in its isolated workspace.';
-  drawApproval('Game storage', text, dismiss + (status.limit ?
+  const recovery = status.hasRecovery ? button('Open recovery copy', 'folder', 'open-recovery-storage', 'ghost', status.id) : '';
+  drawApproval('Game storage', text, dismiss + recovery + (status.limit ?
     button('Unlimited…', '', 'storage-unlimited', 'ghost') +
     button('Increase to ' + (status.limit + 1) + ' GB', '', 'storage-increase', 'primary-button') : ''));
 }
@@ -828,8 +890,7 @@ approval.addEventListener('close', () => {
 function showGameEditor(id) {
   const game = find(id);
   if (!game) return;
-  modal.innerHTML = '<button class="modal-close" data-action="close" aria-label="Close dialog">' + icon('close') +
-    '</button><h2 id="modal-heading">Edit ' + escape(game.title) + '</h2><div class="game-edit-actions">' +
+  modal.innerHTML = dialogClose() + '<h2 id="modal-heading">Edit ' + escape(game.title) + '</h2><div class="game-edit-actions">' +
     gameMenu(game).map(([label, action, glyph]) => button(label, glyph, action, '', id)).join('') +
     (game.installed && !game.launchBlocked ? button('Game storage', 'box', 'game-storage', '', id) +
       button('Open save data', 'folder', 'open-game-storage', '', id) +
@@ -838,11 +899,7 @@ function showGameEditor(id) {
   if (!modal.open) modal.showModal();
 }
 
-modal.addEventListener('click', event => {
-  if (event.target !== modal || !modal.querySelector('.game-edit-actions, #mirror-form')) return;
-  const box = modal.getBoundingClientRect();
-  if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) modal.close();
-});
+modal.addEventListener('close', () => { if (!modal.open) state.pendingDownload = null; });
 
 function note(text, error = false) {
   const element = modal.querySelector('.modal-note');
@@ -928,8 +985,7 @@ async function action(name, id, control) {
     case 'select-mirror': {
       const game = find(id);
       if (!game?.mirrors?.length) return;
-      modal.innerHTML = '<button class="modal-close" data-action="close" aria-label="Close dialog">' + icon('close') +
-        '</button><h2 id="modal-heading">Download mirrors</h2><form id="mirror-form" class="browse-filter-form" data-id="' + escape(id) + '">' +
+      modal.innerHTML = dialogClose() + '<h2 id="modal-heading">Download mirrors</h2><form id="mirror-form" class="browse-filter-form" data-id="' + escape(id) + '">' +
         '<label>Mirror<select name="mirror">' + game.mirrors.map(mirror => '<option>' + escape(mirror) + '</option>').join('') + '</select></label>' +
         '<p id="torrent-note" class="launch-note" hidden>Torrent peers can see your IP address. Upload speed is limited during the transfer, and seeding stops when it finishes.</p>' +
         '<div class="modal-note" role="status" hidden></div><div class="transfer-actions">' +
@@ -939,6 +995,7 @@ async function action(name, id, control) {
         modal.querySelector('#torrent-note').hidden = event.target.value !== 'Torrent';
       });
       modal.showModal();
+      modal.querySelector('[name=mirror]').focus();
       return;
     }
     case 'download': case 'queue-download': {
@@ -952,13 +1009,12 @@ async function action(name, id, control) {
     case 'install-location': state.pendingDownload = null; return showInstallLocation();
     case 'install-choose': case 'install-default': {
       note('Checking folder access…');
-      const location = await invoke('setInstallLocation', name === 'install-choose' ? 'choose' : 'recommended');
-      if (!location) {
-        modal.querySelector('.modal-note').hidden = true;
-        return;
-      }
-      state.installLocation = location;
+      const notice = modal.querySelector('.modal-note');
       const pending = state.pendingDownload;
+      const location = await invoke('setInstallLocation', name === 'install-choose' ? 'choose' : 'recommended');
+      if (location) state.installLocation = location;
+      if (!modal.open || !notice.isConnected) return;
+      if (!location) { notice.hidden = true; return; }
       state.pendingDownload = null;
       modal.close();
       if (pending) await invoke('download', pending.id, pending.mirror, pending.afterCurrent);
@@ -967,7 +1023,9 @@ async function action(name, id, control) {
     case 'download-setup': return invoke('downloadSetup', id);
     case 'download-cancel': return invoke('downloadCancel', id);
     case 'download-requeue': return invoke('downloadRequeue', id);
+    case 'download-start-now': return invoke('downloadStartNow', id);
     case 'download-clear': return invoke('downloadClear', id);
+    case 'download-clear-recent': return invoke('downloadClearRecent');
     case 'download-pause': case 'download-resume': return invoke('downloadPause', id, name === 'download-pause');
     case 'download-target': case 'download-install': return invoke('downloadInstall', id, name === 'download-target');
     case 'download-files': return invoke('downloadOpenFiles', id);
@@ -1030,7 +1088,6 @@ async function action(name, id, control) {
     case 'import': return showImport();
     case 'close': state.pendingDownload = null; return modal.close();
     case 'play': return play(id);
-    case 'play-readonly': modal.close(); return play(id, 'read-only-install', true);
     case 'play-clipboard':
       modal.close();
       approvalRequest = { type: 'clipboard', id };
@@ -1043,18 +1100,28 @@ async function action(name, id, control) {
       return play(request.id, 'clipboard-write', true);
     }
     case 'stop': return invoke('stop', id);
+    case 'migrate-preferences': {
+      const identity = state.preferencesMigrations.get(id);
+      if (!identity || !await invoke('migratePreferences', id, identity)) return;
+      state.preferencesMigrations.delete(id);
+      return play(id);
+    }
     case 'approval-dismiss': return approval.close();
-    case 'external-allow':
-      if (approvalRequest?.type === 'external' && !await invoke('externalDecision', approvalRequest.token, true)) {
+    case 'external-allow': {
+      const request = approvalRequest;
+      if (request?.type !== 'external') return;
+      if (!await invoke('externalDecision', request.token, true)) {
         throw new Error('This approval expired. Request access again from Game options.');
       }
-      return approval.close();
+      if (approvalRequest === request) approval.close();
+      return;
+    }
     case 'storage-unlimited': return showStorage(approvalRequest, true);
     case 'storage-increase': case 'storage-unlimited-confirm': {
       const request = approvalRequest;
       if (request?.type !== 'storage') return;
       const limit = await invoke('gameStorageExpand', request.id, request.limit, name === 'storage-increase' ? 'increase' : 'unlimited');
-      approval.close();
+      if (approvalRequest === request) approval.close();
       return announce('Storage set to ' + (limit ? limit + ' GB' : 'unlimited') + ' for the next launch.');
     }
     case 'desktop-shortcut':
@@ -1064,6 +1131,7 @@ async function action(name, id, control) {
       modal.close();
       return showStorage(await invoke('gameStorage', id));
     case 'open-game-storage': return showExternal(await invoke('openGameStorage', id));
+    case 'open-recovery-storage': return showExternal(await invoke('openGameStorage', id, true));
     case 'store': return invoke('openStore', id);
     case 'share':
       await invoke('share', id);
@@ -1086,7 +1154,7 @@ async function action(name, id, control) {
       const chosen = await invoke(name === 'pick-folder' ? 'pickFolder' : 'pickArtwork');
       if (chosen && modal.open && state.draft) {
         showImport({ ...state.draft, title: document.querySelector('#game-title').value,
-          [name === 'pick-folder' ? 'root' : 'art']: chosen });
+          ...(name === 'pick-folder' ? { root: chosen, singleFile: false } : { art: chosen }) });
       }
       return;
     }
@@ -1155,7 +1223,10 @@ document.addEventListener('submit', async event => {
         genre: values.get('genre') || '', maxBytes: Number(values.get('size')) });
     }
     if (form.id === 'library-edit-form') {
-      await invoke('libraryText', form.dataset.id, form.dataset.field, form.querySelector('textarea, input').value);
+      const { id, field } = form.dataset;
+      const updated = await invoke('libraryText', id, field, new FormData(form).get('value'));
+      const local = state.library.local.find(item => item.id === id);
+      if (local) local[field] = updated;
       modal.close(); await refresh(); renderPage(false); return;
     }
     if (form.id === 'category-form') {
@@ -1191,7 +1262,13 @@ main.addEventListener('change', event => {
 
 function searchChanged() {
   const query = search.value.trim();
-  if (query === state.query) return;
+  const fromDownloads = state.tab === 'downloads' && Boolean(query);
+  if (fromDownloads) {
+    go('browse');
+    search.value = query;
+    search.focus();
+  }
+  if (query === state.query && !fromDownloads) return;
   const libraryVisible = state.tab === 'library' && state.view !== 'detail' && main.querySelector('#library-no-matches');
   const searchVisible = state.tab === 'browse' && state.query && state.view !== 'detail' &&
     state.results === null && main.querySelector('.loading');
@@ -1244,17 +1321,25 @@ main.addEventListener('error', event => {
     if (image.nextElementSibling) image.nextElementSibling.hidden = false;
   }
 }, true);
-window.pine.onPlayExit(({ id, message, notice }) => {
+window.pine.onPlayExit(({ id, message, notice, preferencesMigration }) => {
+  if (preferencesMigration) {
+    state.preferencesMigrations.set(id, preferencesMigration);
+    if (state.view === 'detail' && state.id === id) renderPage(false);
+    return;
+  }
   if (notice) return announce(message);
   if (state.view === 'detail' && state.id === id) { state.feedback = { id, text: message }; renderPage(false); }
   else announce(message, true);
 });
 window.pine.onGameSessions(sessions => {
+  const previous = state.running;
   const active = new Map(sessions.map(session => [session.id, session]));
-  const relevant = state.view === 'detail' &&
-    (state.running.get(state.id)?.stopping !== active.get(state.id)?.stopping);
   state.running = active;
-  if (relevant) renderPage(false);
+  if (state.tab === 'library' && state.view !== 'detail') updateLibrarySessions(previous);
+  else if (state.view === 'detail' &&
+    (previous.get(state.id)?.stopping !== active.get(state.id)?.stopping ||
+      previous.get(state.id)?.percent !== active.get(state.id)?.percent ||
+      previous.get(state.id)?.ready !== active.get(state.id)?.ready)) renderPage(false);
 });
 window.pine.onStorageLimit(status => {
   if (approval.open) queuedStorage = status;
@@ -1330,7 +1415,6 @@ document.addEventListener('contextmenu', event => {
   const brand = event.target.closest('.brand');
   if (!game && !brand) return;
   event.preventDefault();
-  tooltip.hidden = true;
   menu.innerHTML = (game ? gameMenu(game) : [['Create desktop shortcut', 'desktop-shortcut', 'shortcut']]).map(([label, action, glyph]) =>
     '<button role="menuitem" data-action="' + action + '" data-id="' + escape(game?.id) + '">' + icon(glyph, 14) + label + '</button>'
   ).join('');
@@ -1338,24 +1422,6 @@ document.addEventListener('contextmenu', event => {
   menu.style.left = Math.max(4, Math.min(event.clientX, innerWidth - menu.offsetWidth - 4)) + 'px';
   menu.style.top = Math.max(4, Math.min(event.clientY, innerHeight - menu.offsetHeight - 4)) + 'px';
   menu.querySelector('button').focus();
-});
-document.addEventListener('pointerover', event => {
-  const target = event.target.closest('[data-tooltip]');
-  if (!target || target.contains(event.relatedTarget)) return;
-  clearTimeout(tipTimer);
-  tipTimer = setTimeout(() => {
-    if (!target.isConnected || modal.open || approval.open || viewer.open || !menu.hidden) return;
-    const bounds = target.getBoundingClientRect();
-    tooltip.textContent = target.dataset.tooltip;
-    tooltip.style.left = Math.min(bounds.left, innerWidth - 295) + 'px';
-    tooltip.style.top = Math.min(bounds.bottom + 5, innerHeight - 40) + 'px';
-    tooltip.hidden = false;
-  }, 420);
-});
-document.addEventListener('pointerout', event => {
-  const target = event.target.closest('[data-tooltip]');
-  if (!target || target.contains(event.relatedTarget)) return;
-  clearTimeout(tipTimer); tooltip.hidden = true;
 });
 document.addEventListener('dragstart', event => {
   const transfer = event.target.closest('[data-download-queue]');
@@ -1370,7 +1436,6 @@ document.addEventListener('dragstart', event => {
   if (target) {
     dragSource = target;
     target.classList.add('drag-source');
-    tooltip.hidden = true;
     event.dataTransfer.setData('application/x-pinelauncher-game', target.dataset.id);
     event.dataTransfer.effectAllowed = 'move';
   }
@@ -1382,9 +1447,9 @@ function markDrop(event) {
   dragTarget = card || group;
   if (!dragTarget || card === dragSource) return null;
   const nextCard = item => {
-    let sibling = item?.nextElementSibling;
-    while (sibling?.hidden || sibling && sibling === dragSource) sibling = sibling.nextElementSibling;
-    return sibling?.dataset.id || '';
+    let sibling = item?.parentElement.nextElementSibling;
+    while (sibling && (sibling.hidden || sibling === dragSource?.parentElement)) sibling = sibling.nextElementSibling;
+    return sibling?.querySelector('.library-card')?.dataset.id || '';
   };
   const box = card?.getBoundingClientRect();
   const after = box && event.clientX > box.left + box.width / 2;

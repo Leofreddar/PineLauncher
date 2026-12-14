@@ -1,14 +1,14 @@
 {
   "name": "pinelauncher",
   "productName": "PineLauncher",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "private": true,
   "description": "A Windows game library with AppContainer isolation.",
   "main": "src/main/app.cjs",
   "scripts": {
     "start": "electron .",
     "build:native": "node scripts/build-native.cjs",
-    "test": "node --test tests/*.test.cjs",
+    "test": "node --check src/main/app.cjs && node --check src/ui/app.js && node --test tests/*.test.cjs",
     "build:icons": "node scripts/build-icons.cjs"
   },
   "engines": {
@@ -19,6 +19,7 @@
     "electron": "45.7.0"
   },
   "dependencies": {
-    "megajs": "1.3.10"
+    "megajs": "1.3.10",
+    "undici": "7.30.5"
   }
 }

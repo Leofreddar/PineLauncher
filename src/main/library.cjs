@@ -25,7 +25,9 @@ function metadata(item) {
     category: categoryId.test(item.category) ? item.category : '',
     catalogId: onlineId.test(item.catalogId) ? item.catalogId : '',
     catalogCover: typeof item.catalogCover === 'string' ? item.catalogCover.slice(0, 2000) : '',
+    catalogIcon: typeof item.catalogIcon === 'string' ? item.catalogIcon.slice(0, 2000) : '',
     catalogPage: typeof item.catalogPage === 'string' ? item.catalogPage.slice(0, 2000) : '',
+    singleFile: item.singleFile === true,
     installSession: /^(?:web-[a-f0-9]{64}|dl-[a-f0-9]{32})$/.test(item.installSession) ? item.installSession : '',
     managedRoot: typeof item.managedRoot === 'string' ? item.managedRoot : '',
     provider: typeof item.provider === 'string' ? item.provider.slice(0, 80) : '',
@@ -195,6 +197,7 @@ class Library {
       }
       if (artworkId.test(patch.art)) item.art = patch.art;
       item.updated = Date.now();
+      return item;
     });
   }
 

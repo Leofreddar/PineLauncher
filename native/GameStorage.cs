@@ -13,7 +13,11 @@ internal sealed class GameStorage
     static readonly Regex UnsafeName = new Regex(@"[\x00-\x1f<>:""/|?*]|[. ]$|^(CON|PRN|AUX|NUL|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3])(\s*\.|$)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     static readonly HashSet<string> Programs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
-        ".exe", ".dll", ".com", ".bat", ".cmd", ".ps1", ".sys", ".scr", ".cpl", ".msi", ".ocx", ".iso", ".cue"
+        ".exe", ".dll", ".asi", ".com", ".bat", ".cmd", ".ps1", ".sys", ".scr", ".cpl", ".msi", ".ocx", ".iso", ".cue"
+    };
+    static readonly string[] ProfileCaches = {
+        @"AppData\Local\D3DSCache", @"AppData\Local\NVIDIA\DXCache", @"AppData\Local\NVIDIA\GLCache",
+        @"ProgramData\Microsoft\Windows\Caches"
     };
 
     sealed class Item {
@@ -45,6 +49,10 @@ internal sealed class GameStorage
     }
 
     internal string Log { get { return log; } }
+    internal UnityPreferences Preferences { get; set; }
+    internal string PreviousPreferences {
+        get { return previous == "-" ? null : Path.Combine(previous, UnityPreferences.Snapshot); }
+    }
 
     static string Extended(string path) { return @"\\?\" + path; }
 
@@ -61,7 +69,7 @@ internal sealed class GameStorage
                 if (++count > MaxEntries) throw new InvalidOperationException("The game workspace contains too many files.");
                 if (UnsafeName.IsMatch(entry.Name) ||
                     (entry.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Offline | FileAttributes.Encrypted | FileAttributes.Device)) != 0)
-                    throw new InvalidOperationException("The workspace contains a link, offline, special or encrypted file.");
+                    continue;
                 string relative = Path.Combine(pair.Item2, entry.Name);
                 var directory = entry as DirectoryInfo;
                 if (directory != null) {
@@ -82,17 +90,20 @@ internal sealed class GameStorage
     static void Copy(Item input, string target, byte[] buffer, bool replace) {
         string destination = Extended(target);
         Directory.CreateDirectory(Path.GetDirectoryName(destination));
-        using (var reader = new FileStream(input.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan))
-        using (var writer = new FileStream(destination, replace ? FileMode.Create : FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536)) {
-            int read;
-            while ((read = reader.Read(buffer, 0, buffer.Length)) != 0) writer.Write(buffer, 0, read);
+        using (var reader = new FileStream(input.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan)) {
+            if (!PineRunner.IsPlainSaveFile(reader.SafeFileHandle.DangerousGetHandle())) return;
+            using (var writer = new FileStream(destination, replace ? FileMode.Create : FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536)) {
+                int read;
+                while ((read = reader.Read(buffer, 0, buffer.Length)) != 0) writer.Write(buffer, 0, read);
+            }
         }
     }
 
-    static void Restore(string source, string destination, byte[] buffer, bool changes) {
+    static void Restore(string source, string destination, byte[] buffer, bool changes, bool profile = false) {
         if (!Directory.Exists(source)) return;
         foreach (var file in Files(source, false)) {
             if (changes && Programs.Contains(Path.GetExtension(file.Relative))) continue;
+            if (profile && ProfileCache(file.Relative)) continue;
             Copy(file, Path.Combine(destination, file.Relative), buffer, changes);
         }
     }
@@ -106,11 +117,11 @@ internal sealed class GameStorage
         var buffer = new byte[1024 * 1024];
         string savedProfile = Path.Combine(previous, "profile");
         if (!Directory.Exists(savedProfile)) {
-            Restore(previous, scratch, buffer, false);
+            Restore(previous, scratch, buffer, false, true);
             MigrateLocalFiles(previous, buffer);
             return;
         }
-        Restore(savedProfile, scratch, buffer, false);
+        Restore(savedProfile, scratch, buffer, false, true);
         Restore(Path.Combine(previous, "package"), Path.Combine(scratch, package), buffer, false);
         if (!File.Exists(Path.Combine(previous, "storage-v2"))) MigrateLocalFiles(savedProfile, buffer);
         string changes = Path.Combine(previous, "changes");
@@ -122,7 +133,7 @@ internal sealed class GameStorage
         string local = Path.Combine(savedProfile, "AppData", "Local");
         if (!Directory.Exists(local)) return;
         foreach (var file in Files(local, false)) {
-            if (Under(file.Relative, "Packages")) continue;
+            if (Under(file.Relative, "Packages") || ProfileCache(Path.Combine("AppData", "Local", file.Relative))) continue;
             string target = Path.Combine(scratch, package, "AC", file.Relative);
             if (!File.Exists(Extended(target))) Copy(file, target, buffer, false);
         }
@@ -138,13 +149,19 @@ internal sealed class GameStorage
         return relative.StartsWith(directory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
     }
 
+    static bool ProfileCache(string relative) {
+        foreach (var cache in ProfileCaches) if (Under(relative, cache)) return true;
+        return false;
+    }
+
     internal int Check(bool final) {
         long interval = original.Count >= 10000 ? 5000 : 750;
         if (!final && clock.ElapsedMilliseconds - lastCheck < interval) return 0;
         lastCheck = clock.ElapsedMilliseconds;
         if (drive.AvailableFreeSpace < Reserve) return DiskExit;
+        long preferenceBytes = Preferences == null ? 0 : Preferences.Size();
         if (limit == 0) return 0;
-        long used = retainedGameBytes + (File.Exists(log) ? new FileInfo(log).Length : 0);
+        long used = preferenceBytes + retainedGameBytes + (File.Exists(log) ? new FileInfo(log).Length : 0);
         foreach (var file in Files(scratch, !final)) used += file.Length;
         if (trackGame) foreach (var file in Files(game, !final)) if (Changed(file)) used += file.Length;
         if (used <= limit) return 0;
@@ -158,12 +175,18 @@ internal sealed class GameStorage
         string profile = Path.Combine(capture, "profile");
         Directory.CreateDirectory(profile);
         File.WriteAllText(Path.Combine(capture, "storage-v2"), "");
+        string preferences = Path.Combine(capture, UnityPreferences.Snapshot);
+        if (Preferences != null) Preferences.Capture(preferences);
+        else if (PreviousPreferences != null && File.Exists(PreviousPreferences)) {
+            var old = new FileInfo(PreviousPreferences);
+            if (old.Length <= UnityPreferences.MaxBytes && (old.Attributes & FileAttributes.ReparsePoint) == 0) old.CopyTo(preferences);
+        }
         foreach (var file in Files(scratch, false)) {
             if (Under(file.Relative, package)) {
                 string relative = file.Relative.Substring(package.Length + 1);
                 if (!Under(relative, Path.Combine("AC", "Temp")))
                     Copy(file, Path.Combine(capture, "package", relative), buffer, false);
-            } else if (!Under(file.Relative, packages)) {
+            } else if (!Under(file.Relative, packages) && !ProfileCache(file.Relative)) {
                 Copy(file, Path.Combine(profile, file.Relative), buffer, false);
             }
         }

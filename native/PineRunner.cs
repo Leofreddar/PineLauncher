@@ -82,6 +82,8 @@ internal static class PineRunner
     static extern bool DuplicateHandle(IntPtr source, IntPtr handle, IntPtr target, out IntPtr duplicate,
         uint access, bool inherit, uint options);
     [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int id);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder image, ref int length);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool inJob);
     delegate bool WindowVisitor(IntPtr window, IntPtr ignored);
@@ -89,6 +91,7 @@ internal static class PineRunner
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out WindowBounds bounds);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int length);
     [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr window);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
@@ -101,6 +104,8 @@ internal static class PineRunner
     }
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool GetFileInformationByHandle(IntPtr file, out FileIdentity information);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFinalPathNameByHandle(IntPtr file, StringBuilder path, uint size, uint flags);
     [DllImport("advapi32.dll")] static extern uint GetSecurityInfo(
         IntPtr file, int type, uint information, IntPtr owner, IntPtr group, IntPtr dacl, out IntPtr sacl, out IntPtr descriptor);
     [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetAce(IntPtr acl, int index, out IntPtr ace);
@@ -286,10 +291,69 @@ internal static class PineRunner
         if (broad.Exists(path => game.Equals(path, StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException("Select a dedicated game folder instead of a folder shared by multiple apps or personal files.");
 
-        CopyTree(game, Path.Combine(session, "game"), drive);
+        CopyTree(game, Path.Combine(session, "game"), drive, true);
     }
 
-    static void CopyTree(string source, string destination, DriveInfo drive) {
+    static void StageFile(string target, string session) {
+        RequireStandardUser();
+        target = Path.GetFullPath(target);
+        session = Path.GetFullPath(session);
+        LocalNtfs(target);
+        var drive = LocalNtfs(session);
+        CheckPlainPath(target);
+        CheckPlainPath(session);
+        if (!Path.GetExtension(target).Equals(".exe", StringComparison.OrdinalIgnoreCase) || ContainsPath(session, target))
+            throw new InvalidOperationException("Choose a Windows executable outside the sandbox workspace.");
+        string destination = Path.Combine(session, "game");
+        if (Directory.Exists(destination)) throw new InvalidOperationException("The copy destination must be a new folder.");
+        Directory.CreateDirectory(destination);
+        var copy = new WorkspaceCopy(drive, true);
+        copy.File(@"\\?\" + target, @"\\?\" + Path.Combine(destination, Path.GetFileName(target)));
+    }
+
+    sealed class WorkspaceCopy {
+        const long Reserve = 2L * 1024 * 1024 * 1024;
+        const long Refresh = 64L * 1024 * 1024;
+        readonly byte[] buffer = new byte[1024 * 1024];
+        readonly DriveInfo drive;
+        readonly bool progress;
+        readonly StringBuilder resolved = new StringBuilder(32768);
+        readonly Stopwatch clock = Stopwatch.StartNew();
+        long remaining, nextRefresh, sent, lastReport;
+
+        internal WorkspaceCopy(DriveInfo drive, bool progress) {
+            this.drive = drive;
+            this.progress = progress;
+        }
+
+        internal void File(string input, string output) {
+            using (var reader = new FileStream(input, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan)) {
+                var handle = reader.SafeFileHandle.DangerousGetHandle();
+                uint length = GetFinalPathNameByHandle(handle, resolved, (uint)resolved.Capacity, 0);
+                if (length == 0 || length >= resolved.Capacity || !input.Equals(resolved.ToString(), StringComparison.OrdinalIgnoreCase) || !IsPlainSaveFile(handle))
+                    throw new InvalidOperationException("The copy contains a linked or special file, or a file changed locations.");
+                if (sent >= nextRefresh || reader.Length > remaining) {
+                    remaining = drive.AvailableFreeSpace - Reserve;
+                    nextRefresh = sent + Refresh;
+                }
+                if (reader.Length > remaining) throw new InvalidOperationException("Free more space on the launch-copy drive and try again.");
+                using (var writer = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536)) {
+                    int count;
+                    while ((count = reader.Read(buffer, 0, buffer.Length)) != 0) {
+                        writer.Write(buffer, 0, count);
+                        sent += count;
+                        remaining -= count;
+                        if (progress && clock.ElapsedMilliseconds - lastReport >= 250) {
+                            lastReport = clock.ElapsedMilliseconds;
+                            Console.WriteLine("COPIED_BYTES " + sent);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    static void CopyTree(string source, string destination, DriveInfo drive, bool progress = false) {
         if (ContainsPath(source, destination) || ContainsPath(destination, source) || Directory.Exists(destination))
             throw new InvalidOperationException("The copy destination must be a new, separate folder.");
         // Use extended paths for ordinary local NTFS file operations, after validating the roots.
@@ -301,7 +365,7 @@ internal static class PineRunner
         var unsupportedName = new Regex(@"[\x00-\x1f<>:""/|?*]|[. ]$|^(CON|PRN|AUX|NUL|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3])(\s*\.|$)",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         const FileAttributes blocked = FileAttributes.ReparsePoint | FileAttributes.Offline | FileAttributes.Encrypted | FileAttributes.Device;
-        var buffer = new byte[1024 * 1024];
+        var copy = new WorkspaceCopy(drive, progress);
         int count = 0;
         while (pending.Count > 0) {
             var pair = pending.Pop();
@@ -319,14 +383,7 @@ internal static class PineRunner
                     continue;
                 }
                 // Stream only the file contents into a new file, without copying links, ACLs or alternate streams.
-                using (var reader = new FileStream(input, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan)) {
-                    if (drive.AvailableFreeSpace < reader.Length + 2L * 1024 * 1024 * 1024)
-                        throw new InvalidOperationException("Free more space on the launch-copy drive and try again.");
-                    using (var writer = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536)) {
-                        int read;
-                        while ((read = reader.Read(buffer, 0, buffer.Length)) != 0) writer.Write(buffer, 0, read);
-                    }
-                }
+                copy.File(input, output);
             }
         }
     }
@@ -347,8 +404,10 @@ internal static class PineRunner
         return "0x" + code.ToString("X8") + (code == 0xC0000008 ? " (invalid Windows handle)" : "");
     }
 
-    static int FindVisibleWindow(IntPtr job, IntPtr focusOwner) {
+    static int FindVisibleWindow(IntPtr job, IntPtr focusOwner, out bool steamVisible, out bool crashDialog) {
         int found = 0;
+        bool steamWindow = false;
+        bool crashed = false;
         EnumWindows(delegate(IntPtr window, IntPtr ignored) {
             if (!IsWindowVisible(window)) return true;
             WindowBounds bounds;
@@ -356,21 +415,50 @@ internal static class PineRunner
             if (!GetWindowRect(window, out bounds) || bounds.Right - bounds.Left < 32 || bounds.Bottom - bounds.Top < 32) return true;
             int cloaked;
             if (DwmGetWindowAttribute(window, 14, out cloaked, 4) == 0 && cloaked != 0) return true;
-            int id;
-            GetWindowThreadProcessId(window, out id);
-            if (id == 0) return true;
-            IntPtr process = OpenProcess(0x1000, false, id);
-            if (process == IntPtr.Zero) return true;
-            try {
-                bool member;
-                if (!IsProcessInJob(process, job, out member) || !member) return true;
-                found = id;
-                if (focusOwner != IntPtr.Zero && IsWindowEnabled(window) && GetForegroundWindow() == focusOwner)
-                    SetForegroundWindow(window);
+            bool steam;
+            int process = WindowProcessInJob(window, job, true, out steam);
+            if (steam) steamWindow = true;
+            if (process == 0 || steam) return true;
+            var title = new StringBuilder(80);
+            if (GetWindowText(window, title, title.Capacity) != 0 && String.Equals(title.ToString(), "Unhandled Exception", StringComparison.OrdinalIgnoreCase)) {
+                crashed = true;
                 return false;
-            } finally { CloseHandle(process); }
+            }
+            found = process;
+            if (focusOwner != IntPtr.Zero && IsWindowEnabled(window) && GetForegroundWindow() == focusOwner)
+                SetForegroundWindow(window);
+            return false;
         }, IntPtr.Zero);
+        steamVisible = steamWindow;
+        crashDialog = crashed;
         return found;
+    }
+
+    static int WindowProcessInJob(IntPtr window, IntPtr job) {
+        bool ignored;
+        return WindowProcessInJob(window, job, false, out ignored);
+    }
+
+    static int WindowProcessInJob(IntPtr window, IntPtr job, bool inspectImage, out bool steam) {
+        steam = false;
+        int id;
+        GetWindowThreadProcessId(window, out id);
+        if (id == 0) return 0;
+        IntPtr process = OpenProcess(0x1000, false, id);
+        if (process == IntPtr.Zero) return 0;
+        try {
+            bool member;
+            if (!IsProcessInJob(process, job, out member) || !member) return 0;
+            if (inspectImage) {
+                var image = new StringBuilder(1024);
+                int length = image.Capacity;
+                if (QueryFullProcessImageName(process, 0, image, ref length)) {
+                    string name = Path.GetFileName(image.ToString()).ToLowerInvariant();
+                    steam = name == "steam.exe" || name == "steamwebhelper.exe" || name == "steamerrorreporter.exe";
+                }
+            }
+            return id;
+        } finally { CloseHandle(process); }
     }
 
     static void LabelLow(string windows, string folder) {
@@ -400,16 +488,9 @@ internal static class PineRunner
         if (stopping == null) {
             stopping = Stopwatch.StartNew();
             EnumWindows(delegate(IntPtr window, IntPtr ignored) {
-                int id;
-                GetWindowThreadProcessId(window, out id);
-                IntPtr process = OpenProcess(0x1000, false, id);
-                if (process == IntPtr.Zero) return true;
-                try {
-                    bool member;
-                    if (IsProcessInJob(process, job, out member) && member && IsWindowVisible(window))
-                        PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero);
-                    return true;
-                } finally { CloseHandle(process); }
+                if (IsWindowVisible(window) && WindowProcessInJob(window, job) != 0)
+                    PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero);
+                return true;
             }, IntPtr.Zero);
         }
         if (stopping.Elapsed.TotalSeconds < 7 || !ActiveChildren(job)) return false;
@@ -417,7 +498,28 @@ internal static class PineRunner
         return true;
     }
 
-    static int Run(string[] arguments, bool expectWindow, GameStorage storage, bool clipboardWrite = false, string install = null) {
+    static int CaptureStoppedSession(GameStorage storage, IntPtr job) {
+        var ending = Stopwatch.StartNew();
+        while (ActiveChildren(job)) {
+            if (ending.Elapsed.TotalSeconds > 5) return 249;
+            Thread.Sleep(50);
+        }
+        int issue = StorageCheck(storage, job, true);
+        if (issue != 0) return issue;
+        storage.Capture();
+        Console.WriteLine("STORAGE_STOP_CAPTURED");
+        return 249;
+    }
+
+    internal static bool IsPlainSaveFile(IntPtr handle) {
+        FileIdentity file;
+        Check(GetFileInformationByHandle(handle, out file), "Check game storage file");
+        return file.Links == 1 &&
+            (file.Attributes & (uint)(FileAttributes.ReparsePoint | FileAttributes.Offline | FileAttributes.Encrypted | FileAttributes.Device)) == 0;
+    }
+
+    static int Run(string[] arguments, bool expectWindow, GameStorage storage, bool clipboardWrite = false,
+        string install = null) {
         RequireStandardUser();
         var root = Path.GetFullPath(arguments[0]);
         var file = Path.GetFullPath(arguments[1]);
@@ -464,6 +566,7 @@ internal static class PineRunner
         bool installedGrant = false;
         Child child = new Child();
         Stopwatch stopping = null;
+        FullscreenCursor cursor = null;
         string stopMarker = Path.Combine(root, "stop-requested");
         try {
             if (storage != null) storage.Prepare(profile);
@@ -491,6 +594,11 @@ internal static class PineRunner
                 if (runInGame) Directory.CreateDirectory(webview);
             }
             var identity = new SecurityIdentifier(sid);
+            if (storage != null && runInGame) {
+                string snapshot = Path.Combine(root, "unity-migrated.bin");
+                if (!File.Exists(snapshot)) snapshot = storage.PreviousPreferences;
+                storage.Preferences = UnityPreferences.TryOpen(file, identity, snapshot, CheckPlainPath);
+            }
             SetGrant(readOnly, identity, install != null || storage == null ? FileSystemRights.ReadAndExecute : FileSystemRights.Modify);
             installedGrant = install != null;
             if (Directory.Exists(tools)) SetGrant(tools, identity, FileSystemRights.ReadAndExecute);
@@ -558,18 +666,33 @@ internal static class PineRunner
             Check(AssignProcessToJobObject(job, child.Process), "Assign isolated process tree");
             Check(ResumeThread(child.Thread) != uint.MaxValue, "Start verified sandbox process");
             resumed = true;
+            if (storage != null) cursor = new FullscreenCursor(window => WindowProcessInJob(window, job) != 0);
             Console.WriteLine("STARTED " + child.Id);
             if (expectWindow) {
                 var elapsed = Stopwatch.StartNew();
+                long steamOnlySince = -1;
                 long rawHandle;
                 var focusOwner = Int64.TryParse(Environment.GetEnvironmentVariable("PINELAUNCHER_FOCUS_OWNER"), out rawHandle)
                     ? new IntPtr(rawHandle) : IntPtr.Zero;
                 while (true) {
-                    if (storage != null && StopRequested(stopMarker, job, ref stopping)) return 249;
+                    if (storage != null && StopRequested(stopMarker, job, ref stopping)) return CaptureStoppedSession(storage, job);
                     int storageIssue = StorageCheck(storage, job, false);
                     if (storageIssue != 0) return storageIssue;
-                    int visible = FindVisibleWindow(job, focusOwner);
+                    bool steamVisible, crashDialog;
+                    int visible = FindVisibleWindow(job, focusOwner, out steamVisible, out crashDialog);
+                    if (crashDialog) {
+                        Console.Error.WriteLine("The game showed an unhandled exception during startup.");
+                        ReadLog(logPath);
+                        return 246;
+                    }
                     if (visible != 0) { Console.WriteLine("VISIBLE " + visible); break; }
+                    if (!steamVisible) steamOnlySince = -1;
+                    else if (steamOnlySince == -1) steamOnlySince = elapsed.ElapsedMilliseconds;
+                    else if (elapsed.ElapsedMilliseconds - steamOnlySince >= 2500 &&
+                        WaitForSingleObject(child.Process, 0) == 0) {
+                        Console.Error.WriteLine("This game handed startup to Steam. PineLauncher’s isolated session cannot use your signed-in Steam client.");
+                        return 253;
+                    }
                     if (!ActiveChildren(job)) {
                         storageIssue = StorageCheck(storage, job, true);
                         if (storageIssue != 0) return storageIssue;
@@ -587,11 +710,25 @@ internal static class PineRunner
                     Thread.Sleep(125);
                 }
             }
-            if (storage == null) Check(WaitForSingleObject(child.Process, uint.MaxValue) == 0, "Wait for sandbox process");
+            if (storage == null && Environment.GetEnvironmentVariable("PINELAUNCHER_ARCHIVE_PROGRESS") == "1") {
+                uint wait;
+                int lastPercent = -1;
+                while ((wait = WaitForSingleObject(child.Process, 250)) == 258) {
+                    var entries = Regex.Matches(TailLog(logPath), @"(?:^|[\r\n\x08])\s*(\d{1,3})%");
+                    int percent;
+                    if (entries.Count > 0 && Int32.TryParse(entries[entries.Count - 1].Groups[1].Value, out percent) &&
+                        percent > lastPercent && percent <= 100) {
+                        lastPercent = percent;
+                        Console.WriteLine("PROGRESS " + percent);
+                    }
+                }
+                Check(wait == 0, "Wait for sandbox process");
+            }
+            else if (storage == null) Check(WaitForSingleObject(child.Process, uint.MaxValue) == 0, "Wait for sandbox process");
             else {
                 uint wait;
                 while ((wait = WaitForSingleObject(child.Process, 125)) == 258) {
-                    if (StopRequested(stopMarker, job, ref stopping)) return 249;
+                    if (StopRequested(stopMarker, job, ref stopping)) return CaptureStoppedSession(storage, job);
                     int storageIssue = StorageCheck(storage, job, false);
                     if (storageIssue != 0) return storageIssue;
                 }
@@ -599,9 +736,11 @@ internal static class PineRunner
             }
             uint result;
             Check(GetExitCodeProcess(child.Process, out result), "Read sandbox exit code");
+            if (storage != null && stopping != null && result != 0 && !ActiveChildren(job))
+                return CaptureStoppedSession(storage, job);
             if (result == 0 || (storage != null && !ActiveChildren(job))) {
                 while (ActiveChildren(job)) {
-                    if (storage != null && StopRequested(stopMarker, job, ref stopping)) return 249;
+                    if (storage != null && StopRequested(stopMarker, job, ref stopping)) return CaptureStoppedSession(storage, job);
                     int storageIssue = StorageCheck(storage, job, false);
                     if (storageIssue != 0) return storageIssue;
                     Thread.Sleep(125);
@@ -623,6 +762,7 @@ internal static class PineRunner
             }
             return unchecked((int)result);
         } finally {
+            if (cursor != null) cursor.Dispose();
             if (child.Process != IntPtr.Zero && !resumed) TerminateProcess(child.Process, 1);
             if (job != IntPtr.Zero) CloseHandle(job);
             if (child.Process != IntPtr.Zero) CloseHandle(child.Process);
@@ -640,21 +780,31 @@ internal static class PineRunner
                 try { SetGrant(readOnly, identity, FileSystemRights.ReadAndExecute, true); }
                 catch (Exception error) { Console.Error.WriteLine("Could not remove the expired game access rule: " + error.Message); }
             }
+            if (storage != null && storage.Preferences != null) {
+                try { storage.Preferences.Dispose(); }
+                catch (Exception error) { Console.Error.WriteLine("Could not clean up the isolated preferences: " + error.Message); }
+            }
             if (sid != IntPtr.Zero) { FreeSid(sid); DeleteAppContainerProfile(profile); }
         }
     }
 
     static void ReadLog(string path) {
+        string tail = TailLog(path);
+        if (tail.Length > 0) Console.Error.WriteLine(tail);
+    }
+
+    static string TailLog(string path) {
         try {
             using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) {
                 if (stream.Length > 6000) stream.Seek(-6000, SeekOrigin.End);
                 using (var reader = new StreamReader(stream)) {
                     var buffer = new char[6000];
                     int count = reader.ReadBlock(buffer, 0, buffer.Length);
-                    if (count > 0) Console.Error.WriteLine(buffer, 0, count);
+                    return new String(buffer, 0, count);
                 }
             }
-        } catch (IOException) { /* Exit code remains available. */ }
+        } catch (IOException) { return ""; }
+        catch (UnauthorizedAccessException) { return ""; }
     }
 
     static int Main(string[] args) {
@@ -663,10 +813,19 @@ internal static class PineRunner
             AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
             if (args.Length == 1 && args[0] == "--version") { Console.WriteLine("PineRunner AppContainer 6"); return 0; }
             if (args.Length == 3 && args[0] == "--stage") { Stage(args[1], args[2]); Console.WriteLine("STAGED"); return 0; }
+            if (args.Length == 3 && args[0] == "--stage-file") { StageFile(args[1], args[2]); Console.WriteLine("STAGED"); return 0; }
             if (args.Length == 2 && args[0] == "--check-folder") { CheckFolder(args[1]); Console.WriteLine("VERIFIED"); return 0; }
             if (args.Length == 3 && args[0] == "--publish") { Publish(args[1], args[2]); Console.WriteLine("COPIED"); return 0; }
+            if (args.Length == 4 && args[0] == "--migrate-preferences") {
+                RequireStandardUser();
+                CheckPlainPath(args[1]);
+                UnityPreferences.Migrate(args[1], args[2], args[3], CheckPlainPath);
+                Console.WriteLine("MIGRATED");
+                return 0;
+            }
             bool installed = args.Length == 7 && args[0] == "--play-installed";
-            if (installed || args.Length >= 6 && (args[0] == "--play-storage" || args[0] == "--play-storage-clipboard-write")) {
+            if (installed || args.Length >= 6 && (args[0] == "--play-storage" ||
+                args[0] == "--play-storage-clipboard-write")) {
                 long limit;
                 if (!long.TryParse(args[1], out limit) || limit < 0 || (args[2] != "keep" && args[2] != "temporary"))
                     throw new ArgumentException("The game storage settings are invalid.");

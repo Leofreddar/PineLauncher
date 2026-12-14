@@ -105,9 +105,10 @@ class ImportGame {
       localWindowsPath(target);
       if (!(await fs.lstat(target).catch(() => null))?.isFile()) throw new Error('Choose a local ISO file.');
     }
-    this.selection = { target, root, art: null, disc };
+    const singleFile = detected?.platform === 'windows';
+    this.selection = { target, root, art: null, disc, singleFile };
     return {
-      target, root, architecture: detected?.architecture, disc,
+      target, root, architecture: detected?.architecture, disc, singleFile,
       title: path.basename(target, path.extname(target)).replace(/[_-]+/g, ' ')
     };
   }
@@ -117,13 +118,14 @@ class ImportGame {
     if (!selection) throw new Error('Choose the executable first.');
     if (selection.disc) throw new Error('Choose an install location under Downloads.');
     const result = await this.dialog.showOpenDialog(window, {
-      title: 'Choose the dedicated game folder', defaultPath: selection.root,
+      title: 'Include the game folder', defaultPath: selection.root,
       properties: ['openDirectory', 'dontAddToRecent']
     });
     if (result.canceled || this.selection !== selection) return null;
     const [root] = result.filePaths;
     await validateSelection(selection.target, root);
     selection.root = root;
+    selection.singleFile = false;
     return root;
   }
 
@@ -162,11 +164,11 @@ class ImportGame {
       }
       const detected = await validateSelection(selection.target, selection.root);
       const digest = await hashExecutable(selection.target);
-      const storageBytes = await diskUsage(selection.root);
+      const storageBytes = selection.singleFile ? (await fs.stat(selection.target)).size : await diskUsage(selection.root);
       const source = this.sourceForFile(selection.target);
       const { id, obsoleteArtwork } = await this.library.import({
         id: 'local-' + digest, title, art, target: selection.target,
-        root: selection.root, architecture: detected.architecture, storageBytes,
+        root: selection.root, architecture: detected.architecture, storageBytes, singleFile: selection.singleFile,
         ...(source ? { catalogId: source.id, catalogPage: source.page, provider: source.provider } : {}),
         requirements: await machineRequirements(storageBytes)
       });

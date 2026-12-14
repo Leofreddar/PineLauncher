@@ -27,7 +27,7 @@ function readWindowsHeader(coff, optional, fileSize, offset) {
   return { platform: 'windows', architecture, format: 'pe' };
 }
 
-async function inspectTarget(file) {
+async function inspectTarget(file, includeIcon = false) {
   const stat = await fs.lstat(file).catch(() => null);
   if (!stat?.isFile()) throw new Error('The executable is missing or is a link. Select the original game file.');
   const handle = await fs.open(file, 'r');
@@ -53,10 +53,44 @@ async function inspectTarget(file) {
     if (offset < 64 || offset > stat.size - 94) {
       throw new Error('The selected file has an invalid Windows executable header.');
     }
-    return readWindowsHeader(await read(24, offset), await read(70, offset + 24), stat.size, offset);
+    const coff = await read(24, offset);
+    const target = readWindowsHeader(coff, await read(70, offset + 24), stat.size, offset);
+    if (includeIcon) target.embeddedIcon = await hasEmbeddedIcon(coff, offset + 24, target.architecture === 'x86', read);
+    return target;
   } finally {
     await handle.close();
   }
+}
+
+async function hasEmbeddedIcon(coff, optionalOffset, x86, read) {
+  const optionalSize = coff.readUInt16LE(20);
+  const sections = coff.readUInt16LE(6);
+  const entry = x86 ? 112 : 128;
+  if (!sections || sections > 96 || optionalSize < entry + 8) return false;
+  const directory = await read(4, optionalOffset + entry - 20);
+  if (directory.length < 4 || directory.readUInt32LE(0) < 3) return false;
+  const resource = await read(8, optionalOffset + entry);
+  if (resource.length !== 8 || resource.readUInt32LE(4) < 16) return false;
+  const rva = resource.readUInt32LE(0);
+  if (!rva) return false;
+  const headers = await read(sections * 40, optionalOffset + optionalSize);
+  for (let i = 0; i + 40 <= headers.length; i += 40) {
+    const delta = rva - headers.readUInt32LE(i + 12);
+    const room = headers.readUInt32LE(i + 16) - delta;
+    if (delta < 0 || room < 16) continue;
+    const position = headers.readUInt32LE(i + 20) + delta;
+    const root = await read(16, position);
+    if (root.length !== 16) return false;
+    const named = root.readUInt16LE(12);
+    const count = root.readUInt16LE(14);
+    if (!count || count > 256 || 16 + (named + count) * 8 > Math.min(room, resource.readUInt32LE(4))) return false;
+    const entries = await read(count * 8, position + 16 + named * 8);
+    for (let j = 0; j + 8 <= entries.length; j += 8) {
+      if (entries.readUInt32LE(j) === 14 && (entries.readUInt32LE(j + 4) >>> 31)) return true;
+    }
+    return false;
+  }
+  return false;
 }
 
 async function inspectGame(file) {

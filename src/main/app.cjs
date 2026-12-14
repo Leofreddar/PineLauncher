@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, protocol, ipcMain, dialog, clipboard, shell, nativeImage, nativeTheme, powerMonitor, powerSaveBlocker } = require('electron');
+const { app, BrowserWindow, Menu, Tray, protocol, ipcMain, dialog, clipboard, shell, nativeImage, nativeTheme, powerMonitor, powerSaveBlocker, session } = require('electron');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
@@ -18,6 +18,8 @@ const { ExternalAccess } = require('./external-access.cjs');
 const { Settings } = require('./settings.cjs');
 const { Updates, scheduled } = require('./updates.cjs');
 const { LauncherUpdates } = require('./launcher-updates.cjs');
+const { DownloadNetwork } = require('./download-network.cjs');
+const { showShortcutProgress, partition: shortcutPartition } = require('./shortcut-progress.cjs');
 
 const appURL = 'pine-ui://app/index.html';
 const ui = path.join(__dirname, '..', 'ui');
@@ -29,6 +31,9 @@ const mime = {
 const csp = "default-src 'none'; script-src 'self'; style-src 'self'; " +
   "img-src 'self' data:; font-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
 let window;
+let tray;
+let quitting = false;
+let downloadManager;
 let gameSandbox;
 let playGame;
 let resumeTransfers;
@@ -41,6 +46,7 @@ const updateWindowTheme = () => window?.setTitleBarOverlay({ color: nativeTheme.
   symbolColor: nativeTheme.shouldUseDarkColors ? '#b8b8b8' : '#444444', height: 63 });
 const catalog = new Catalog();
 const iconCache = new Map();
+const shortcuts = new Map();
 
 app.setName('PineLauncher');
 app.enableSandbox();
@@ -58,10 +64,56 @@ function fromArguments(argv) {
 function shortcutGame(argv) {
   return argv.map(argument => /^--play-library=((?:local|web)-[a-f0-9]{64})$/.exec(argument)?.[1]).find(Boolean);
 }
+function launchEntry(id) {
+  return library.find(id) || (onlineId.test(id) && library.snapshot().local.find(entry => entry.catalogId === id));
+}
+function quitWhenIdle() {
+  if (!window && !shortcuts.size && !gameSandbox?.busy) app.quit();
+}
+function showMainWindow() {
+  if (!window) { createWindow(); return; }
+  if (window.isMinimized()) window.restore();
+  window.show();
+  window.focus();
+}
+function showTray() {
+  if (tray) return;
+  const image = nativeImage.createFromPath(path.join(ui, 'art', 'pine.png')).resize({ width: 16, height: 16 });
+  tray = new Tray(image);
+  tray.setToolTip('PineLauncher');
+  tray.on('click', showMainWindow);
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: 'Open PineLauncher', click: showMainWindow },
+    { label: 'Quit PineLauncher', click: () => app.quit() }
+  ]));
+}
 async function playShortcut(id) {
-  try { await playGame(id); }
-  catch (error) { dialog.showErrorBox('PineLauncher', error.message); }
-  finally { if (!window && !gameSandbox?.busy) app.quit(); }
+  const game = launchEntry(id);
+  const key = game?.id || id;
+  const existing = shortcuts.get(key);
+  if (existing) {
+    if (!existing.progress.window.isDestroyed()) existing.progress.window.focus();
+    return;
+  }
+  if (game && gameSandbox.gameBusy(key)) return;
+  const progress = showShortcutProgress(game?.title || 'PineLauncher', path.join(ui, 'art', 'pine.png'));
+  const attempt = { progress, starting: true };
+  shortcuts.set(key, attempt);
+  progress.window.once('closed', () => {
+    if (!attempt.starting) shortcuts.delete(key);
+    quitWhenIdle();
+  });
+  try {
+    if (!game) throw new Error('This game is no longer in your Library.');
+    await playGame(id, '', false, progress.window);
+    progress.close();
+  } catch (error) {
+    progress.fail(error.message.slice(0, 330));
+  } finally {
+    attempt.starting = false;
+    if (progress.window.isDestroyed()) shortcuts.delete(key);
+    quitWhenIdle();
+  }
 }
 
 function receive(id) {
@@ -90,7 +142,7 @@ async function serveArtwork(value) {
       const visited = new Set();
       for (let hop = 0; hop < 4 && address && !visited.has(address); hop++) {
         visited.add(address);
-        response = await fetch(address, options);
+        response = await catalogFetch(address, options);
         if (![301, 302, 303, 307, 308].includes(response.status)) break;
         const next = artworkRedirect(address, response.headers.get('location'));
         await response.body?.cancel();
@@ -127,17 +179,28 @@ async function serveArtwork(value) {
   return new Response(null, { status: 404 });
 }
 
+function catalogFetch(address, options) {
+  return session.fromPartition('pine-catalog').fetch(address, options);
+}
+
 async function serve(request) {
   const url = new URL(request.url);
   if (request.method !== 'GET' || url.host !== 'app' || url.hash) return new Response(null, { status: 404 });
   if (url.pathname === '/store-art') return serveArtwork(url.searchParams.get('src'));
+  if (url.pathname === '/lookup-art') {
+    const id = url.searchParams.get('id');
+    const game = onlineId.test(id || '') ? catalog.find(id) : null;
+    const source = game?.coverLookup ? sourceFor(game.page) : null;
+    const address = game?.cover || await source?.coverFor?.(game.title);
+    return address ? serveArtwork(address) : new Response(null, { status: 404 });
+  }
   if (url.search) return new Response(null, { status: 404 });
   let file;
   if (url.pathname.startsWith('/cover/')) {
     const name = url.pathname.slice(7);
     if (!artworkId.test(name)) return new Response(null, { status: 404 });
     file = path.join(library.artwork, name);
-  } else if (/^\/(?:index\.html|app\.js|styles\.css|icons\.js|fontawesome\.js|art\/pine\.(?:svg|png))$/.test(url.pathname)) {
+  } else if (/^\/(?:index\.html|app\.js|shortcut\.(?:html|js)|styles\.css|icons\.js|fontawesome\.js|art\/pine\.(?:svg|png))$/.test(url.pathname)) {
     file = path.join(ui, url.pathname.slice(1));
   } else {
     return new Response(null, { status: 404 });
@@ -159,10 +222,16 @@ function createWindow() {
     icon: path.join(ui, 'art', 'pine.png'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'), sandbox: true, nodeIntegration: false,
-      contextIsolation: true, webSecurity: true, spellcheck: false, devTools: !app.isPackaged
+      contextIsolation: true, webSecurity: true, spellcheck: false, devTools: !app.isPackaged, disableDialogs: true
     }
   });
   const contents = window.webContents;
+  window.on('close', event => {
+    if (quitting || !downloadManager?.hasBackgroundWork) return;
+    showTray();
+    event.preventDefault();
+    window.hide();
+  });
   window.on('app-command', (_event, command) => {
     if (['browser-backward', 'browser-forward'].includes(command)) {
       contents.send('pine:navigate', command.endsWith('backward') ? -1 : 1);
@@ -208,8 +277,8 @@ async function localEntry(game) {
     const key = game.target + '|' + info.mtimeMs;
     if (!iconCache.has(key)) {
       iconCache.set(key, (async () => {
-        const target = await inspectTarget(game.target);
-        if (target.platform !== 'windows') return '';
+        const target = await inspectTarget(game.target, true);
+        if (!target.embeddedIcon) return '';
         return (await app.getFileIcon(game.target, { size: 'large' })).toDataURL();
       })().catch(() => ''));
       if (iconCache.size > 200) iconCache.delete(iconCache.keys().next().value);
@@ -217,6 +286,7 @@ async function localEntry(game) {
     icon = await iconCache.get(key);
   }
   return { ...game, icon, cover: game.art ? 'cover/' + game.art : '', catalogCover: artworkUrl(game.catalogCover),
+    catalogIcon: artworkUrl(game.catalogIcon),
     launchBlocked: launcherTarget(game.target),
     screenshots: game.screenshots.map(file => 'cover/' + file), installed, origin: 'local' };
 }
@@ -237,7 +307,7 @@ async function data(installer, manager) {
   }), categories, order, categoryIcons, sections: catalog.collections(), providers: catalog.hosts(), incoming };
 }
 
-async function handlers() {
+async function handlers(preferences, network) {
   const importer = new ImportGame(dialog, library);
   const localData = process.env.LOCALAPPDATA;
   const runner = app.isPackaged ? path.join(process.resourcesPath, 'PineRunner.exe') : undefined;
@@ -248,23 +318,24 @@ async function handlers() {
   }, dosbox);
   const external = new ExternalAccess(shell, dialog, folder => sandbox.verifyFolder(folder));
   gameSandbox = sandbox;
-  sandbox.onIdle = () => { if (!window) app.quit(); };
-  sandbox.onSessions = states => window?.webContents.send('pine:game-sessions', states);
+  sandbox.onIdle = quitWhenIdle;
+  sandbox.onSessions = states => {
+    window?.webContents.send('pine:game-sessions', states);
+    for (const { id, percent } of states) shortcuts.get(id)?.progress.report(percent);
+  };
   const maintenance = new Set();
   const archiver = app.isPackaged ? path.join(process.resourcesPath, 'seven-zip', '7z.exe') :
     path.join(process.env.ProgramFiles || 'C:\\Program Files', '7-Zip', '7z.exe');
   const aria = app.isPackaged ? path.join(process.resourcesPath, 'aria2', 'aria2c.exe') :
     path.join(__dirname, '..', '..', 'native', 'aria2', 'aria2c.exe');
   const downloads = new DownloadQueue(path.join(localData || app.getPath('userData'), 'PineLauncher', 'downloads'),
-    archiver, sandbox, undefined, input => downloadInBrowser({ ...input, aria }));
+    archiver, sandbox, undefined, input => downloadInBrowser({ ...input, aria, network }));
   const installLocation = new InstallLocation(path.join(app.getPath('userData'), 'install-location.json'),
     path.join(localData || app.getPath('userData'), 'PineLauncher', 'Games'), sandbox,
     [downloads.directory, sandbox.sessions, sandbox.storage.directory, sandbox.storage.legacy, app.getPath('userData'), process.env.SystemRoot,
       process.env.ProgramFiles, process.env['ProgramFiles(x86)'], app.isPackaged && path.dirname(process.execPath)]);
   await installLocation.load();
   const installer = new Installer(installLocation, sandbox, library);
-  const preferences = new Settings(path.join(app.getPath('userData'), 'settings.json'));
-  await preferences.load();
   let wakeLock;
   const updateWakeLock = () => {
     if (preferences.value.keepAwake && manager.working && wakeLock === undefined) {
@@ -276,6 +347,7 @@ async function handlers() {
   };
   const manager = new DownloadManager(path.join(app.getPath('userData'), 'downloads.json'), downloads,
     records => { updateWakeLock(); window?.webContents.send('pine:downloads', records); }, installer);
+  downloadManager = manager;
   await manager.load();
   resumeTransfers = () => {
     if (!installLocation.folder) return;
@@ -295,7 +367,6 @@ async function handlers() {
     clearTimeout(resumeTimer);
     resumeTimer = setTimeout(() => manager.setSleeping(false), 2000);
   });
-  let quitting = false;
   app.on('before-quit', event => {
     if (quitting) return;
     quitting = true;
@@ -366,14 +437,20 @@ async function handlers() {
   bind('downloads', () => manager.snapshot());
   bind('download-move', (id, anchor, after) => manager.move(id, anchor, after));
   bind('download-requeue', id => manager.requeue(id));
+  bind('download-start-now', id => manager.startNow(id));
   bind('download-cancel', id => manager.cancel(id));
-  bind('download-clear', async id => {
+  const clearDownload = async id => {
     const record = manager.record(id);
     const installed = record?.localId && library.find(record.localId);
     if (record?.phase === 'done' && installed && !installed.catalogPage && record.game.page) {
       await library.edit(installed.id, { catalogPage: record.game.page });
     }
     return manager.clear(id);
+  };
+  bind('download-clear', clearDownload);
+  bind('download-clear-recent', async () => {
+    for (const record of manager.snapshot().filter(item => item.canClear)) await clearDownload(record.game.id);
+    return manager.snapshot();
   });
   bind('game-sessions', () => sandbox.states());
   bind('stop', id => sandbox.stop(id));
@@ -455,9 +532,10 @@ async function handlers() {
   bind('pick-folder', () => importer.chooseFolder(window));
   bind('pick-artwork', () => importer.chooseArtwork(window));
   bind('import', title => importer.commit(title));
-  bind('library-text', (id, field, value) => {
+  bind('library-text', async (id, field, value) => {
     if (!['title', 'description', 'requirements'].includes(field) || typeof value !== 'string') throw new Error('Invalid game information.');
-    return library.edit(id, { [field]: value.trim() });
+    const updated = await library.edit(id, { [field]: value.trim() });
+    return updated[field];
   });
   bind('library-open', id => {
     const game = library.find(id);
@@ -573,7 +651,8 @@ async function handlers() {
     await library.setSaved(game, value);
   });
   async function storageStatus(game, used = 0) {
-    return { id: game.id, title: game.title, limit: await sandbox.storage.limit(game), used };
+    const [limit, backup] = await Promise.all([sandbox.storage.limit(game), sandbox.storage.recovery(game)]);
+    return { id: game.id, title: game.title, limit, used, hasRecovery: Boolean(backup) };
   }
   sandbox.onStorageLimit = (game, used, limit) => {
     if (!window) return;
@@ -595,29 +674,42 @@ async function handlers() {
     }
     return sandbox.storage.expand(game, current, choice === 'unlimited');
   });
-  bind('open-game-storage', async id => {
+  bind('open-game-storage', async (id, recovery) => {
     const game = library.find(id);
     if (!game) throw new Error('This game is unavailable.');
-    return external.request(window, game, await sandbox.storage.latest(game), 'explorer');
+    const folder = recovery === true ? await sandbox.storage.recovery(game) : await sandbox.storage.latest(game);
+    if (!folder) throw new Error('This game has no recovery copy.');
+    return external.request(window, game, folder, 'explorer');
   });
-  playGame = async (id, permission = '', confirmed = false) => {
-    const game = library.find(id) || (onlineId.test(id) && library.snapshot().local.find(entry => entry.catalogId === id));
+  bind('migrate-preferences', async (id, identity) => {
+    const game = library.find(id);
+    if (!game || typeof identity !== 'string' || identity.length > 200) throw new Error('The settings location is unavailable.');
+    if (maintenance.has(id)) return false;
+    maintenance.add(id);
+    try {
+      await sandbox.stopAndWait(id);
+      if (library.find(id)?.target !== game.target) throw new Error('The game’s launch target changed.');
+      await sandbox.migratePreferences(game, identity);
+    }
+    finally { maintenance.delete(id); }
+    return true;
+  });
+  playGame = async (id, permission = '', confirmed = false, focusWindow = window) => {
+    const game = launchEntry(id);
     if (!game) throw new Error('Import a local executable before choosing Play.');
-    if (!['', 'clipboard-write', 'read-only-install'].includes(permission)) throw new Error('This sandbox permission is unavailable.');
-    if (maintenance.has(game.id)) throw new Error('This game is being uninstalled.');
+    if (!['', 'clipboard-write'].includes(permission)) throw new Error('This sandbox permission is unavailable.');
+    if (maintenance.has(game.id)) throw new Error('PineLauncher is finishing a change to this game.');
     requireGameTarget(game.target);
     if (sandbox.gameBusy(game.id)) return false;
     if (permission) {
       if (!window || confirmed !== true || sandbox.gameBusy(game.id) || library.find(game.id)?.target !== game.target) return false;
     }
-    if (permission === 'read-only-install' && !installer.canUninstall(game)) {
-      throw new Error('Only PineLauncher-managed games can play without a copy.');
-    }
-    const handle = window?.getNativeWindowHandle();
+    const handle = focusWindow && !focusWindow.isDestroyed() ? focusWindow.getNativeWindowHandle() : undefined;
     const focusOwner = handle?.length === 8 ? handle.readBigUInt64LE().toString() : '';
-    return sandbox.launch(game, () => downloads.requirePrepared(game.target), permission === 'clipboard-write', focusOwner, permission === 'read-only-install');
+    return sandbox.launch(game, () => downloads.requirePrepared(game.target), permission === 'clipboard-write',
+      focusOwner);
   };
-  bind('play', playGame);
+  bind('play', (id, permission, confirmed) => playGame(id, permission, confirmed));
   function shareLink(id) {
     const game = library.find(id);
     const key = game?.catalogId && game.catalogPage ? game.catalogId : id;
@@ -636,7 +728,16 @@ async function handlers() {
     if (!link) throw new Error('Paste a valid PineLauncher link.');
     return link;
   });
-  bind('open-store', id => shell.openExternal(steam.steamId.test(id) ? steam.productPage(id) : productPage(listing(id))));
+  bind('open-store', async id => {
+    if (steam.steamId.test(id)) return shell.openExternal(steam.productPage(id));
+    const entry = listing(id);
+    const page = productPage(entry);
+    const provider = sourceFor(page);
+    const source = provider?.externalPage ? provider.externalPage(entry) ||
+      provider.externalPage(await catalog.detail(entry)) : page;
+    if (!source) throw new Error('The exact game page is unavailable.');
+    return shell.openExternal(source);
+  });
 }
 
 if (!app.requestSingleInstanceLock()) {
@@ -650,25 +751,37 @@ if (!app.requestSingleInstanceLock()) {
       return;
     }
     pendingWindow = true;
-    if (!window && playGame) createWindow();
-    if (window?.isMinimized()) window.restore();
-    window?.focus();
+    if (playGame) showMainWindow();
     receive(fromArguments(args));
   });
-  app.on('window-all-closed', () => { if (!gameSandbox?.busy) app.quit(); });
+  app.on('window-all-closed', quitWhenIdle);
   app.whenReady().then(async () => {
     Menu.setApplicationMenu(null);
     library = new Library(app.getPath('userData'));
     await library.load();
-    configureSources(await loadSources(app.isPackaged ? path.dirname(process.execPath) : null));
+    const preferences = new Settings(path.join(app.getPath('userData'), 'settings.json'));
+    await preferences.load();
+    const network = new DownloadNetwork(() => preferences.value.downloadProxies);
+    configureSources(await loadSources(app.isPackaged ? path.dirname(process.execPath) : null, network.fetch, catalogFetch));
     protocol.handle('pine-ui', serve);
-    await handlers();
+    session.fromPartition(shortcutPartition).protocol.handle('pine-ui', serve);
+    await handlers(preferences, network);
     if (app.isPackaged) registerLinks();
     if (!pendingShortcut || pendingWindow) { if (!window) createWindow(); }
     if (pendingShortcut) void playShortcut(pendingShortcut);
-  }).catch(error => {
-    dialog.showErrorBox('PineLauncher could not open', error.message);
-    app.quit();
+  }).catch(async error => {
+    console.error('PineLauncher could not open:', error.message);
+    try {
+      if (!window) window = new BrowserWindow({ width: 640, height: 320, title: 'PineLauncher', backgroundColor: '#141414',
+        webPreferences: { sandbox: true, nodeIntegration: false, contextIsolation: true, disableDialogs: true } });
+      const message = error.message.slice(0, 600).replace(/[&<>]/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[character]);
+      const html = '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" ' +
+        'content="default-src \'none\'; style-src \'unsafe-inline\'"><title>PineLauncher</title>' +
+        '<style>body{background:#141414;color:#fafafa;font:16px system-ui;margin:32px}h1{font-size:24px}p{overflow-wrap:anywhere}</style>' +
+        '<h1>PineLauncher could not open</h1><p>' + message + '</p>';
+      await window.loadURL('data:text/html;base64,' + Buffer.from(html).toString('base64'));
+      window.show();
+    } catch { app.quit(); }
   });
 }
 

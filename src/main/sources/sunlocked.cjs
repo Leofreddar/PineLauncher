@@ -76,11 +76,11 @@ module.exports = (config, fetcher) => source(config, {
   releaseTitle: html => attributes(/<button\b[^>]*\bdata-post-raw-title\s*=[^>]+>/i.exec(html)?.[0] || '')['data-post-raw-title'],
   browserStart({ anchors, url }) {
     const link = downloadOffer(anchors, url);
-    return link && { url: url(link.href), method: 'GET', mirror: 'UploadHaven' };
+    return link && { url: url(link.href), method: 'GET', mirror: 'UploadHaven', timeout: 90000 };
   },
   browserSteps: [{
-    path: '/download/', button: '#form-download #submitFree.ready[type="submit"]',
-    challenge: '.cf-turnstile', response: 'input[name="cf-turnstile-response"]'
+    host: 'uploadhaven.com', path: '/download/', button: '#form-download #submitFree.ready[type="submit"]',
+    cooldown: '#form-download .download-timer-seconds', countdown: '#form-download .download-timer-seconds', visible: true
   }],
   pagePattern: /^\/[a-z0-9][a-z0-9_-]*-free-download(?:-\d+)?\/?$/i,
   hops: [

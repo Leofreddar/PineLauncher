@@ -18,9 +18,10 @@ test('SteamUnlocked selects its provider download button and ignores lookalike a
   const offer = 'https://' + source.config.hosts[0] + '/download/' + 'a'.repeat(32);
   const listings = '<a class="su-dl-primary" href="https://other.invalid/download/' + 'a'.repeat(32) + '">Ad</a>' +
     '<a class="su-dl-primary" href="' + offer + '">Download</a>';
-  assert.deepEqual(source.browserStart(listings, page), { url: offer, method: 'GET', mirror: 'UploadHaven' });
+  assert.deepEqual(source.browserStart(listings, page), { url: offer, method: 'GET', mirror: 'UploadHaven', timeout: 90000 });
   assert.equal(source.browserStart('<a class="su-dl-primary" href="/download/no-token">Invalid</a>', page), undefined);
-  assert.ok(source.browserSteps[0].challenge);
+  assert.match(source.browserSteps[0].button, /\.ready/);
+  assert.equal(source.browserSteps[0].countdown, '#form-download .download-timer-seconds');
 });
 
 test('shared resolver follows a custom JSON fragment and checked redirect, skips loops, and orders parts', async () => {

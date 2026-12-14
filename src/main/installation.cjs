@@ -160,7 +160,8 @@ class Installer {
         id: 'local-' + digest, title: game.title, target: path.join(final, candidate.relative), root: final,
         architecture: candidate.architecture, storageBytes, provider: game.provider, catalogId: game.page ? game.id : '',
         ...(game.art ? { art: game.art } : {}),
-        catalogCover: game.cover, catalogPage: game.page, installSession: game.session, managedRoot: final, release: game.release || '',
+        catalogCover: game.cover || game.screenshots?.[0], catalogIcon: game.icon,
+        catalogPage: game.page, installSession: game.session, managedRoot: final, release: game.release || '',
         requirements: 'Storage: ' + (storageBytes / 1024 ** 3).toFixed(2) + ' GiB'
       });
       return id;

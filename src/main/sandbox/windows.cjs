@@ -6,38 +6,60 @@ const { GameStorage, gigabyte } = require('./storage.cjs');
 const { inspectGame, selectSandbox, localWindowsPath, relativeTarget, hashExecutable, requireGameTarget } = require('../platform.cjs');
 
 const defaultRunner = path.join(__dirname, '..', '..', '..', 'native', 'PineRunner.exe');
-const exitSummary = message => /\bE007\b/.test(message) ?
-  'The app timed out creating its WebView2 window (E007).' : message.split(/\r?\n/, 1)[0];
-
-function stage(source, destination, runner = defaultRunner, signal) {
-  return helper(runner, ['--stage', source, destination], 'STAGED', signal);
+function exitSummary(message) {
+  if (/\bE007\b/.test(message)) return 'The app timed out creating its WebView2 window (E007).';
+  return message.split(/\r?\n/, 1)[0];
 }
 
-function helper(runner, args, expected, signal) {
+function stage(source, destination, runner = defaultRunner, signal, onBytes, singleFile = false) {
+  return helper(runner, [singleFile ? '--stage-file' : '--stage', source, destination], 'STAGED', signal, onBytes);
+}
+
+function helper(runner, args, expected, signal, onBytes) {
   return new Promise((resolve, reject) => {
-    execFile(runner, args, {
-      windowsHide: true, timeout: 45 * 60 * 1000, maxBuffer: 128 * 1024, signal
+    const child = execFile(runner, args, {
+      windowsHide: true, timeout: 45 * 60 * 1000, maxBuffer: 512 * 1024, signal
     }, (error, stdout, stderr) => {
-      if (error || stdout.trim() !== expected) {
+      if (error || stdout.trim().split(/\r?\n/).at(-1) !== expected) {
         return reject(new Error(stderr.split(/\r?\n/).find(line => line && !line.startsWith('#<')) ||
           'Could not prepare the folder. Check PineLauncher’s access and available disk space.'));
       }
       resolve();
     });
+    if (onBytes) {
+      let tail = '';
+      child.stdout.setEncoding('utf8').on('data', data => {
+        const lines = (tail + data).split(/\r?\n/);
+        tail = lines.pop().slice(-80);
+        const bytes = Number(/^COPIED_BYTES (\d+)$/.exec(lines.at(-1))?.[1]);
+        if (Number.isSafeInteger(bytes)) onBytes(bytes);
+      });
+    }
   });
 }
 
-function run(binary, args, onExit, windowRequired = false, focusOwner = '') {
+function run(binary, args, onExit, windowRequired = false, focusOwner = '', onPreferencesUnavailable, onPercent) {
   const child = spawn(binary, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, PINELAUNCHER_FOCUS_OWNER: focusOwner } });
+    env: { ...process.env, PINELAUNCHER_FOCUS_OWNER: focusOwner, PINELAUNCHER_ARCHIVE_PROGRESS: onPercent ? '1' : '' } });
   let stdout = '';
   let stderr = '';
   let started;
   let completed;
+  let preferencesReported = false;
+  let lastPercent = -1;
   const start = new Promise((resolve, reject) => { started = { resolve, reject, ok: false }; });
   const done = new Promise(resolve => { completed = resolve; });
   child.stdout.on('data', data => {
     stdout = (stdout + data).slice(-4096);
+    if (onPercent) {
+      const percent = Number([...stdout.matchAll(/^PROGRESS (\d{1,3})\r?\n/gm)].at(-1)?.[1]);
+      if (percent > lastPercent && percent <= 100) onPercent(lastPercent = percent);
+    }
+    const preferenceNotice = /^PREFERENCES_(?:UNAVAILABLE|MIGRATABLE ([^\r\n]+))\r?\n/m.exec(stdout);
+    if (!preferencesReported && preferenceNotice) {
+      preferencesReported = true;
+      onPreferencesUnavailable?.(preferenceNotice[1]);
+    }
     const ready = windowRequired ? /^VISIBLE \d+/m : /^STARTED \d+/m;
     if (!started.ok && ready.test(stdout)) {
       started.ok = true;
@@ -54,7 +76,8 @@ function run(binary, args, onExit, windowRequired = false, focusOwner = '') {
     if (!started.ok) started.reject(new Error(message.trim()));
     if (started.ok && failure) onExit?.(message.trim(), code);
     const storageBytes = code === 247 ? Number(/^STORAGE_LIMIT (\d+)$/m.exec(stdout)?.[1]) : 0;
-    completed({ code, stderr, failure, storageBytes, captured: /^STORAGE_CAPTURED$/m.test(stdout) });
+    const forcedSave = code === 249 && /^STORAGE_STOP_CAPTURED\r?$/m.test(stdout);
+    completed({ code, stderr, failure, storageBytes, forcedSave, captured: forcedSave || /^STORAGE_CAPTURED\r?$/m.test(stdout) });
   });
   return { start, done, stop: () => child.kill() };
 }
@@ -77,7 +100,8 @@ class WindowsSandbox {
   states() {
     const active = [];
     for (const [id, sessions] of this.#running) {
-      active.push({ id, stopping: [...sessions].every(session => session.stopping) });
+      active.push({ id, stopping: [...sessions].every(session => session.stopping), ready: [...sessions].some(session => session.ready),
+        percent: Math.max(...[...sessions].map(session => session.percent || 0)) });
     }
     return active;
   }
@@ -95,6 +119,13 @@ class WindowsSandbox {
       });
     }));
     this.onSessions?.(this.states());
+    return sessions.length > 0;
+  }
+
+  async stopAndWait(id) {
+    const sessions = [...(this.#running.get(id) || [])];
+    await this.stop(id);
+    await Promise.all(sessions.map(session => session.finished));
     return sessions.length > 0;
   }
 
@@ -116,20 +147,36 @@ class WindowsSandbox {
   verifyFolder(folder) { return helper(this.runner, ['--check-folder', folder], 'VERIFIED'); }
   publish(source, destination) { return helper(this.runner, ['--publish', source, destination], 'COPIED'); }
 
+  async migratePreferences(game, identity) {
+    requireGameTarget(game.target);
+    if ('local-' + await hashExecutable(game.target) !== game.id) {
+      throw new Error('The executable has changed. Import it again before moving preferences.');
+    }
+    const folder = await this.storage.folder(game);
+    await helper(this.runner, ['--migrate-preferences', game.target, identity, path.join(folder, 'unity-migrated.bin')], 'MIGRATED');
+  }
+
   async launch(game, verifyTarget, clipboardWrite = false, focusOwner = '', readOnlyInstall = false) {
     requireGameTarget(game.target);
     this.#active++;
-    const activity = { preparing: new AbortController() };
+    let complete;
+    const activity = { preparing: new AbortController(), finished: new Promise(resolve => { complete = resolve; }) };
     const signal = activity.preparing.signal;
     const sessions = this.#running.get(game.id) || new Set();
     sessions.add(activity);
     this.#running.set(game.id, sessions);
     this.onSessions?.(this.states());
+    const setPercent = percent => {
+      if (percent <= (activity.percent || 0)) return;
+      activity.percent = percent;
+      this.onSessions?.(this.states());
+    };
     const finished = () => {
       sessions.delete(activity);
       if (!sessions.size) this.#running.delete(game.id);
       this.onSessions?.(this.states());
       this.#finished();
+      complete();
     };
     let directory;
     let lease;
@@ -142,9 +189,11 @@ class WindowsSandbox {
       localWindowsPath(game.root);
       const executable = relativeTarget(game.root, game.target);
       const adapter = selectSandbox(host, await inspectGame(game.target));
+      const standalone = game.singleFile && adapter === 'appcontainer' && !readOnlyInstall;
+      setPercent(12);
       if (readOnlyInstall && (adapter !== 'appcontainer' ||
           !game.installSession || path.relative(game.root, game.managedRoot || '') || !/\.exe$/i.test(game.target))) {
-        throw new Error('Play without a copy is available for PineLauncher-managed Windows games.');
+        throw new Error('The read-only launch target is outside a managed Windows installation.');
       }
       signal.throwIfAborted();
       lease = await this.storage.checkout(game);
@@ -158,34 +207,51 @@ class WindowsSandbox {
       if (!readOnlyInstall && game.managedRoot && Number.isSafeInteger(game.storageBytes) && game.storageBytes > 0) {
         const disk = await fs.statfs(this.sessions, { bigint: true });
         if (disk.bavail * disk.bsize < BigInt(game.storageBytes) + 2n * 1024n ** 3n) {
-          throw new Error('Free disk space on the sandbox drive or choose Play without a copy under Game options.');
+          throw new Error('Free space on the sandbox drive for the isolated game copy.');
         }
       }
       directory = await fs.mkdtemp(path.join(this.sessions, 'play-'));
       signal.throwIfAborted();
-      if (!readOnlyInstall) await stage(game.root, directory, this.runner, signal);
-      const launchFile = readOnlyInstall ? game.target : path.join(directory, 'game', executable);
+      setPercent(20);
+      if (!readOnlyInstall) await stage(standalone ? game.target : game.root, directory, this.runner, signal, bytes => {
+        if (game.storageBytes > 0) setPercent(20 + Math.min(60, Math.floor(60 * bytes / game.storageBytes)));
+      }, standalone);
+      setPercent(82);
+      const launchFile = readOnlyInstall ? game.target : path.join(directory, 'game', standalone ? path.basename(game.target) : executable);
       selectSandbox(host, await inspectGame(launchFile));
       if ('local-' + await hashExecutable(launchFile) !== game.id) {
         throw new Error('The executable has changed. Import it again before playing.');
+      }
+      const seed = path.join(lease.folder, 'unity-migrated.bin');
+      const optionalFile = file => fs.lstat(file).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+        return null;
+      });
+      const seeded = await optionalFile(seed);
+      if (seeded?.isFile() && seeded.size <= 2 * 1024 * 1024) {
+        const saved = lease.snapshot && await optionalFile(path.join(lease.snapshot, 'unity-preferences.bin'));
+        if (!saved || seeded.mtimeMs > saved.mtimeMs)
+          await fs.copyFile(seed, path.join(directory, 'unity-migrated.bin'));
       }
       const args = adapter === 'dosbox' ? await this.dosArguments(directory, launchFile) : [directory, launchFile];
       if (readOnlyInstall) args.push(game.managedRoot);
       signal.throwIfAborted();
       activity.directory = directory;
+      setPercent(94);
       const mode = readOnlyInstall ? '--play-installed' : clipboardWrite ? '--play-storage-clipboard-write' : '--play-storage';
       const child = run(this.runner, [mode,
         String(lease.limit * gigabyte), lease.keep ? 'keep' : 'temporary',
         lease.snapshot || '-', ...args], (message, code) => {
         if (activity.stopping && code === 249) return;
         this.onExit?.({ id: game.id, message: exitSummary(message) });
-      }, true, focusOwner);
+      }, true, focusOwner, identity => this.onExit?.({ id: game.id, notice: true, preferencesMigration: identity,
+        message: 'Windows already has preferences for this game. The sandbox kept them separate.' }));
       const cleanup = directory;
       const session = lease;
       handedOff = true;
-      void child.done.then(async ({ captured, storageBytes }) => {
+      void child.done.then(async ({ captured, storageBytes, forcedSave }) => {
         try {
-          if (captured) await this.storage.publish(session, path.join(cleanup, 'captured-storage'));
+          if (captured) await this.storage.publish(session, path.join(cleanup, 'captured-storage'), forcedSave);
         } catch (error) {
           this.onExit?.({ id: game.id, message: 'Game storage could not be saved. The previous save was kept. ' + error.message });
         } finally {
@@ -196,6 +262,8 @@ class WindowsSandbox {
         }
       });
       await child.start;
+      activity.ready = true;
+      setPercent(100);
       return true;
     } catch (error) {
       if (activity.stopping) return false;
@@ -210,10 +278,11 @@ class WindowsSandbox {
     }
   }
 
-  async tool(directory, binary, args, signal) {
+  async tool(directory, binary, args, signal, onPercent) {
     await this.verifyHost();
     signal?.throwIfAborted();
-    const child = run(this.runner, [directory, binary, ...args]);
+    const child = run(this.runner, [directory, binary, ...(onPercent ? ['-bsp1', '-bso0'] : []), ...args],
+      undefined, false, '', undefined, onPercent);
     signal?.addEventListener('abort', child.stop, { once: true });
     try {
       await child.start;

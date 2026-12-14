@@ -94,7 +94,7 @@ test('Browse reads listing metadata without exposing scripts, remote redirects, 
     return new Response(body, { headers: { 'content-type': 'text/html' } });
   });
   assert.equal(sections.length, 7);
-  const data = await catalog.page('popular');
+  const data = await catalog.page('popular', 0, '', { providers: ['sunlocked'] });
   assert.equal(requested.origin, new URL(CATALOG_ORIGIN).origin);
   assert.equal(requested.pathname, '/most-downloaded/');
   assert.equal(data.games.length, 1);
@@ -124,7 +124,7 @@ test('Browse reads listing metadata without exposing scripts, remote redirects, 
   assert.equal(details.requirements, 'RAM 8 GB');
   assert.equal(details.screenshots.length, 1);
   assert.ok(!JSON.stringify(details).includes('example.com/file.zip'));
-  await catalog.page('popular', 2);
+  await catalog.page('popular', 2, '', { providers: ['sunlocked'] });
   assert.equal(requested.pathname, '/most-downloaded/page/2/');
   const unavailable = new Catalog(() => Promise.resolve(new Response(null, { status: 503 })));
   await assert.rejects(unavailable.page('popular'), /did not return a readable listing/);

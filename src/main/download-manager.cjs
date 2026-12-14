@@ -165,6 +165,9 @@ class DownloadManager {
   }
   get working() { return !this.#sleeping && this.#lanes.size > 0 && [...this.#records.values()].some(record =>
     ['connecting', 'downloading', 'checking', 'extracting'].includes(record.phase) && !record.paused && !record.needsVerification); }
+  get hasBackgroundWork() {
+    return [...this.#records.values()].some(record => activePhases.has(record.phase) && record.phase !== 'queued');
+  }
   flush() { return this.#writing; }
 
   #changed(persist = true) {
@@ -185,7 +188,7 @@ class DownloadManager {
   }
 
   #transition(record, phase, message = '') {
-    Object.assign(record, { phase, message, progress: null, needsVerification: false });
+    Object.assign(record, { phase, message, progress: null, operationPercent: undefined, needsVerification: false });
     this.#changed();
   }
 
@@ -196,7 +199,7 @@ class DownloadManager {
         prior.phase === 'failed' && prior.extracted)) return this.snapshot();
     const session = prior?.phase === 'failed' ? prior.session : 'dl-' + randomUUID().replace(/-/g, '');
     const record = {
-      game: { id: game.id, title: game.title, page: game.page, cover: game.cover, origin: 'web',
+      game: { id: game.id, title: game.title, page: game.page, cover: game.cover || game.screenshots?.[0], icon: game.icon, origin: 'web',
         provider: source.displayName, downloadSize: game.downloadSize, release: game.release, mirror: game.mirror },
       providerId: source.id, session, phase: 'queued', at: Date.now(), paused: false, afterCurrent,
       queueOrder: this.#waiting.reduce((last, item) => Math.max(last, (item.record.queueOrder ?? item.record.at) + 1), Date.now()),
@@ -238,6 +241,20 @@ class DownloadManager {
     this.#lanes.delete(record.session);
     this.#waiting.push(task);
     this.#transition(record, 'queued');
+    this.#schedule();
+    return this.snapshot();
+  }
+
+  startNow(id) {
+    const index = this.#waiting.findIndex(task => task.record.game.id === id && task.record.phase === 'queued');
+    if (index < 0) return this.snapshot();
+    const [task] = this.#waiting.splice(index, 1);
+    Object.assign(task.record, { afterCurrent: false, paused: false });
+    task.record.control.setPaused(this.#sleeping || Boolean(task.parked));
+    this.#waiting.unshift(task);
+    const now = Date.now();
+    this.#waiting.forEach(({ record }, order) => { record.queueOrder = now + order; });
+    this.#changed();
     this.#schedule();
     return this.snapshot();
   }
@@ -428,7 +445,8 @@ class DownloadManager {
         }
         const changedPhase = phase !== record.phase || Boolean(event.needsVerification) !== Boolean(record.needsVerification);
         record.needsVerification = Boolean(event.needsVerification);
-        if (phase === 'checking' || phase === 'extracting') record.progress = null;
+        if (phase === 'connecting' && changedPhase) estimate.reset();
+        if (['connecting', 'checking', 'extracting'].includes(phase)) record.progress = null;
         else if (!event.message) {
           record.received = event.overallBytes;
           record.total = event.overallTotal;
@@ -436,6 +454,7 @@ class DownloadManager {
         }
         record.phase = phase;
         record.message = event.message || '';
+        record.operationPercent = Number.isInteger(event.operationPercent) ? event.operationPercent : undefined;
         this.#changed(changedPhase);
       });
       await record.control.wait();

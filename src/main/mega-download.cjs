@@ -3,24 +3,28 @@ const path = require('node:path');
 const { createWriteStream } = require('node:fs');
 const { pipeline } = require('node:stream/promises');
 const { createHash } = require('node:crypto');
-const { File } = require('megajs');
+const { API, File } = require('megajs');
 const { archiveFilename, partNumber } = require('./archive.cjs');
 
 function megaLink(value) {
   try {
     const url = new URL(value);
-    if (url.origin !== 'https://mega.nz' || url.username || url.password || url.search) return '';
+    if (!['https://mega.nz', 'https://mega.co.nz'].includes(url.origin) || url.username || url.password || url.search) return '';
+    url.hostname = 'mega.nz';
+    const legacy = url.pathname === '/' && /^#!([A-Za-z0-9_-]{8})!([A-Za-z0-9_-]{43})$/.exec(url.hash);
+    if (legacy) return url.origin + '/file/' + legacy[1] + '#' + legacy[2];
     const parts = /^\/file\/([A-Za-z0-9_-]{8})(?:%23([A-Za-z0-9_-]{43}))?$/i.exec(url.pathname);
     const key = parts?.[2] || url.hash.slice(1);
     return parts && /^[A-Za-z0-9_-]{43}$/.test(key) ? url.origin + '/file/' + parts[1] + '#' + key : '';
   } catch { return ''; }
 }
 
-async function downloadMega(link, { directory, space, control, report }, open = value => File.fromURL(value)) {
+async function downloadMega(link, { directory, space, control, report, network }, open) {
   const url = megaLink(link);
   if (!url) throw new Error('MEGA did not provide a public file and decryption key.');
   await control?.wait();
-  const file = open(url);
+  const options = network ? { api: new API(false, { fetch: network.fetch }) } : {};
+  const file = open ? open(url) : File.fromURL(url, options);
   await file.loadAttributes();
   const name = archiveFilename(file.name);
   if (file.directory || !name || !Number.isSafeInteger(file.size) || file.size <= 0) throw new Error('MEGA did not provide a downloadable archive.');

@@ -8,9 +8,16 @@ const { archiveFilename, partNumber } = require('./archive.cjs');
 const { expandWindowsDisc, unpackWindowsDisc } = require('./disc-image.cjs');
 const { localWindowsPath } = require('./platform.cjs');
 const { newerVersion } = require('./updates.cjs');
+const { checkMultipart, raceMirrors } = require('./mirror-availability.cjs');
 
 const sessionId = /^(?:web-[a-f0-9]{64}|dl-[a-f0-9]{32})$/;
 const pauseTransfer = new Error('Transfer paused');
+
+class ArchiveSecurityError extends Error {
+  constructor() {
+    super('Windows security blocked a file. If your security software clears the file, retry to use the archive already on disk.');
+  }
+}
 
 function offerId(offer) {
   return createHash('sha256').update(JSON.stringify(offer.map(({ url, method, body }) => [url, method, body?.toString()])))
@@ -188,7 +195,8 @@ class DownloadQueue {
       browserOffers = browserOffers?.filter(offer => offer[0]?.mirror === game.mirror);
       if (!browserOffers?.length) throw new Error('This game no longer lists that mirror.');
     } else if (game.update) browserOffers = browserOffers?.filter(offer => offer[0]?.transfer !== 'torrent');
-    const parts = game.mirror ? [] : uniqueArchives(await source.extractPartsAsync(html, game.page, Boolean(browserOffers?.length), control?.signal));
+    const useNamedMirrors = browserOffers?.some(offer => offer[0]?.mirror);
+    const parts = game.mirror || useNamedMirrors ? [] : uniqueArchives(await source.extractPartsAsync(html, game.page, Boolean(browserOffers?.length), control?.signal));
     if (!parts.length && !browserOffers?.length) throw new Error('This listing did not provide an archive PineLauncher can download.');
     const advertised = source.size?.(html);
     if (!(await fs.lstat(this.archiver).catch(() => null))?.isFile()) {
@@ -234,24 +242,37 @@ class DownloadQueue {
     const unpack = async (part, directory = payload) => {
       await control?.wait();
       const archive = path.join(directory, part.name);
-      report({ phase: 'checking', message: 'Checking archive…', release });
-      await this.sandbox.tool(session, tool, ['t', '-y', '--', archive], control?.signal);
+      const archiveOperation = async (phase, message, args) => {
+        const update = operationPercent => report({ phase, message, release, operationPercent });
+        update(0);
+        try { await this.sandbox.tool(session, tool, args, control?.signal, update); }
+        catch (error) {
+          if (/failed \(22[56]\)|0x(?:800700e[12]|c000090[67])|ERROR_VIRUS_(?:INFECTED|DELETED)|operation did not complete successfully because the file contains a virus|file contains a virus and cannot be opened/i.test(error.message)) {
+            throw new ArchiveSecurityError();
+          }
+          throw error;
+        }
+        update(100);
+      };
+      await archiveOperation('checking', 'Checking archive…', ['t', '-y', '--', archive]);
       await fs.mkdir(path.dirname(output), { recursive: true });
       await this.sandbox.verifyFolder(path.dirname(output));
       await fs.rm(output, { recursive: true, force: true });
       await fs.mkdir(output);
-      report({ phase: 'extracting', message: 'Extracting files…' });
-      await this.sandbox.tool(session, tool, ['x', '-y', '-o' + output, '--', archive], control?.signal);
+      await archiveOperation('extracting', 'Extracting files…', ['x', '-y', '-o' + output, '--', archive]);
       return discFiles();
     };
     if (!parts.length) {
-      const failures = [];
-      const ordered = game.mirror ? browserOffers : this.#rankMirrors(source, browserOffers, payload, stored);
-      for (const offer of ordered) {
+      const ranked = game.mirror ? browserOffers : this.#rankMirrors(source, browserOffers, payload, stored);
+      const ordered = [...new Map(ranked.map(offer => [offerId(offer), offer])).values()];
+      const cachedOffers = new Set(stored.filter(entry => entry.isFile() && /\.(?:partial|crdownload|mega-part|mega-complete|aria2|json|rar|zip|7z)$/i.test(entry.name))
+        .map(entry => path.relative(payload, entry.parentPath).split(path.sep)[0]));
+      return raceMirrors(ordered, control, async (offer, control, update, claim) => {
         const key = offerId(offer);
         const directory = path.join(payload, key);
         await fs.mkdir(directory, { recursive: true });
         await this.sandbox.verifyFolder(directory);
+        control.signal.throwIfAborted();
         const incoming = [];
         let received = 0;
         const first = offer[0];
@@ -265,18 +286,26 @@ class DownloadQueue {
         };
         let checking = false;
         try {
+          if (offer.length > 1) {
+            update({ message: 'Checking archive parts on ' + first.mirror + '…' });
+            await checkMultipart(offer, (start, signal) => this.browser({ source, start, probe: true,
+              referer: start.referer || game.page, directory, space,
+              control: { signal, get paused() { return control?.paused; }, listen: listener => control?.listen(listener) } }),
+            control?.signal);
+          }
           for (const start of offer) {
             await control?.wait();
             const batch = await this.browser({ source, start: { ...start, interactive: Boolean(game.mirror) },
-              referer: game.page, directory,
+              referer: start.referer || game.page, directory,
               space: space - 2n * BigInt(received), control, report: event => {
                 if (!started && event.overallBytes > 0) {
                   started = true;
                   recordStart(Date.now() - startedAt);
                 }
-                report(event.message ? event : { ...event, overallBytes: received + event.overallBytes,
+                update(event.message ? event : { ...event, overallBytes: received + event.overallBytes,
                   overallTotal: offer.length === 1 ? event.overallTotal : advertised || null });
               } });
+            claim();
             if (start.transfer === 'torrent' && batch?.torrent) {
               const files = batch.torrent;
               if (files !== path.join(directory, 'files')) throw new Error('The torrent output is unavailable.');
@@ -312,13 +341,14 @@ class DownloadQueue {
           checking = true;
           return await unpack(selected[0], directory);
         } catch (error) {
-          control?.signal.throwIfAborted();
+          control.signal.throwIfAborted();
+          if (error instanceof ArchiveSecurityError) throw error;
           if (!started && !checking) recordStart(45000);
-          failures.push((offer[0]?.mirror ? offer[0].mirror + ': ' : '') + error.message);
           if (checking) await discard(...incoming.map(part => path.join(directory, part.name)));
+          throw error;
         }
-      }
-      throw new Error(failures.length > 1 ? 'No mirror completed the download. ' + failures.join(' ').slice(0, 265) : failures[0] || 'No mirror is available.');
+      }, { parallel: !game.mirror && ordered.every(offer => offer[0].method === 'GET' && offer[0].mirror),
+        saved: offer => cachedOffers.has(offerId(offer)), report, fatal: error => error instanceof ArchiveSecurityError });
     }
 
     let latest;
@@ -342,6 +372,7 @@ class DownloadQueue {
         return await unpack(parts[0]);
       } catch (error) {
         control?.signal.throwIfAborted();
+        if (error instanceof ArchiveSecurityError) throw error;
         latest = error;
         if (validating && retry < 2) {
           for (const part of parts) await discard(path.join(payload, part.name), path.join(payload, part.name + '.complete.json'));

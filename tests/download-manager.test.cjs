@@ -72,11 +72,13 @@ test('moving an active transfer to the queue pauses it and reuses the same trans
   manager.requeue(one.id);
   assert.equal(manager.record(one.id).phase, 'queued');
   assert.equal(manager.record(one.id).control.paused, true);
-  gates.get(two.id).resolve();
+  manager.startNow(one.id);
   await until(() => manager.record(one.id).phase === 'connecting');
+  assert.equal(manager.record(two.id).phase, 'downloading');
   assert.equal(manager.record(one.id).control.paused, false);
   assert.deepEqual(started, [one.id, two.id]);
   gates.get(one.id).resolve();
+  gates.get(two.id).resolve();
   await until(() => manager.record(one.id).phase === 'done');
   await manager.flush();
 });

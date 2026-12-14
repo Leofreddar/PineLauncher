@@ -12,6 +12,11 @@ module.exports = (config, fetcher) => source(config, {
   preferredArtwork(address) {
     const url = new URL(address);
     url.pathname = url.pathname.replace(/-\d{2,4}x\d{2,4}(?=\.(?:png|jpe?g|webp)(?:\.webp)?$)/i, '');
+    if (url.hostname === 'oceanofgames.com' && url.pathname.startsWith('/wp-content/uploads/') &&
+        config.artworkHosts?.includes('media.oceanofgames.com')) {
+      url.hostname = 'media.oceanofgames.com';
+      url.pathname = url.pathname.slice('/wp-content/uploads'.length);
+    }
     return url.href;
   },
   address(key, cursor, term, origin) {

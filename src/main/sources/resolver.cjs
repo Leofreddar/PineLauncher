@@ -186,9 +186,10 @@ function articleDetails(html) {
   const overview = detailSection(html, /\b(?:game overview|overview|about (?:the|this) game)\b/i);
   const requirements = detailSection(html, /\bsystem requirements?\b/i);
   const lines = (markup, tag) => [...markup.matchAll(new RegExp(`<(${tag})\\b[^>]*>([\\s\\S]*?)<\\/\\1>`, 'gi'))]
-    .map(match => plain(match[2])).filter(Boolean);
+    .flatMap(match => match[2].split(/<br\b[^>]*>/i)).map(plain).filter(Boolean);
   const description = lines(overview, 'p').filter(line => !/^(?:Before you start|Developer:|Publisher:|Release Date:|Genre:)/i.test(line));
-  const specs = lines(requirements, 'p|li').filter(line => /^(?:minimum|recommended|requires |.{2,30}:\s*\S)/i.test(line));
+  const specs = lines(requirements, 'p|li').map(line => line.replace(/^[*•-]\s*/, '').replace(/\s*\*\s*:/, ':'))
+    .filter(line => /^(?:minimum|recommended|requires |.{2,30}:\s*\S)/i.test(line));
   return { description: description.slice(0, 9).join('\n\n').slice(0, 3600), requirements: specs.slice(0, 24).join('\n').slice(0, 3200) };
 }
 function categories(value) {
@@ -222,6 +223,10 @@ function source(config, declarations, fetcher = fetch) {
     browserOffers,
     browserStart: (html, page) => config.browserFallback ? browserOffers(html, page)[0]?.[0] : null,
     browserSteps: declarations.browserSteps || [],
+    browserAvailability: declarations.browserAvailability || [],
+    browserVerification: declarations.browserVerification || [],
+    browserArchivePaths: declarations.browserArchivePaths || [],
+    browserResponsePaths: declarations.browserResponsePaths || [],
     torrentPages: declarations.torrentPages,
     simultaneousMirrors: declarations.simultaneousMirrors || [],
     browserFrames: config.browserFrames || [],

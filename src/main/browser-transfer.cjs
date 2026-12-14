@@ -4,8 +4,30 @@ const { createHash, randomUUID } = require('node:crypto');
 const { createWriteStream } = require('node:fs');
 const { Readable, Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
-const { archiveFilename } = require('./archive.cjs');
+const { archiveFilename, archivePattern } = require('./archive.cjs');
 const { httpAddress, request } = require('./sources/resolver.cjs');
+
+function browserArchiveAddress(source, url, start) {
+  if (!url || !((source.config.archiveHosts || []).includes(url.hostname) ||
+      (source.config.archiveDomains || []).some(domain => url.hostname.endsWith('.' + domain)))) return false;
+  const rules = (source.browserArchivePaths || []).filter(rule => rule.host === url.hostname || rule.hostname?.test(url.hostname));
+  if (rules.some(rule => rule.listingHosts)) {
+    const listing = httpAddress(start.url, source.config.baseUrl, 8192);
+    const file = listing?.pathname.replace(/^\/|\/$/g, '');
+    return Boolean(listing && rules.some(rule => rule.listingHosts?.includes(listing.hostname) &&
+      rule.path.exec(url.pathname)?.[1] === file));
+  }
+  const bound = rules.filter(rule => rule.fileParameter);
+  if (bound.length) {
+    const listing = httpAddress(start.url, source.config.baseUrl, 8192);
+    return bound.some(rule => {
+      const file = listing?.searchParams.get(rule.fileParameter);
+      return listing?.hostname === rule.listingHost && file && rule.path.test(url.pathname) &&
+        url.searchParams.getAll(rule.fileParameter).length === 1 && file === url.searchParams.get(rule.fileParameter);
+    });
+  }
+  return archivePattern.test(url.pathname) || rules.some(rule => rule.path.test(url.pathname));
+}
 
 async function fileSize(file) {
   const info = await fs.lstat(file).catch(error => {
@@ -51,15 +73,13 @@ async function browserTransfer(directory, start) {
 }
 
 async function resumeBrowserTransfer(input, checkpoint) {
-  const { directory, source, referer, space, control, report } = input;
+  const { directory, source, start, referer, space, control, report } = input;
   const { resume } = checkpoint;
   const [last] = resume.urlChain.slice(-1);
   const site = new URL(source.config.baseUrl);
   const trusted = value => {
     const url = httpAddress(value, site, 8192);
-    return url && (url.origin === site.origin || source.config.hosts.includes(url.hostname) ||
-      (source.config.archiveHosts || []).includes(url.hostname) ||
-      (source.config.archiveDomains || []).some(domain => url.hostname.endsWith('.' + domain)));
+    return url && (url.origin === site.origin || source.config.hosts.includes(url.hostname) || browserArchiveAddress(source, url, start));
   };
   if (!resume.urlChain.every(trusted) || BigInt(resume.length) * 2n > space) throw new Error('The saved link cannot be resumed.');
   for (;;) {
@@ -71,7 +91,7 @@ async function resumeBrowserTransfer(input, checkpoint) {
     try {
       if (offset > resume.length || offset < resume.offset) throw new Error('The downloaded bytes changed on disk.');
       if (offset < resume.length) {
-        const response = await request(fetch, new URL(last), referer, { signal,
+        const response = await request(input.network?.fetch || fetch, new URL(last), referer, { signal,
           headers: { Range: 'bytes=' + offset + '-', 'If-Range': resume.eTag, 'Accept-Encoding': 'identity' } });
         const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get('content-range') || '');
         if (response.status !== 206 || !range || +range[1] !== offset || +range[2] !== resume.length - 1 ||
@@ -101,4 +121,4 @@ async function resumeBrowserTransfer(input, checkpoint) {
   }
 }
 
-module.exports = { browserTransfer, resumeBrowserTransfer };
+module.exports = { browserArchiveAddress, browserTransfer, resumeBrowserTransfer };

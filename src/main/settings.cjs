@@ -1,7 +1,8 @@
 const fs = require('node:fs/promises');
 const { randomUUID } = require('node:crypto');
+const { proxyEndpoints } = require('./download-network.cjs');
 
-const defaults = { theme: 'dark', motion: 'system', updates: 'anytime', hour: 2, keepAwake: true };
+const defaults = { theme: 'dark', motion: 'system', updates: 'anytime', hour: 2, keepAwake: true, downloadProxies: [] };
 
 function settings(value = {}) {
   return {
@@ -9,7 +10,8 @@ function settings(value = {}) {
     motion: ['system', 'reduced'].includes(value?.motion) ? value.motion : defaults.motion,
     updates: ['anytime', 'scheduled', 'manual'].includes(value?.updates) ? value.updates : defaults.updates,
     hour: Number.isInteger(value?.hour) && value.hour >= 0 && value.hour < 24 ? value.hour : defaults.hour,
-    keepAwake: typeof value?.keepAwake === 'boolean' ? value.keepAwake : defaults.keepAwake
+    keepAwake: typeof value?.keepAwake === 'boolean' ? value.keepAwake : defaults.keepAwake,
+    downloadProxies: proxyEndpoints(value?.downloadProxies)
   };
 }
 
@@ -21,6 +23,7 @@ class Settings {
     this.value = settings(await fs.readFile(this.file, 'utf8').then(JSON.parse).catch(() => null));
   }
   save(value) {
+    proxyEndpoints(value?.downloadProxies, true);
     const updated = settings(value);
     const task = this.#pending.then(async () => {
       const temporary = this.file + '.' + randomUUID() + '.tmp';

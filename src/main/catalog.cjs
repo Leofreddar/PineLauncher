@@ -98,9 +98,11 @@ class Catalog {
         const page = source.pageAddress(item.href, feed.address);
         if (!page || !item.title || seen.has(page)) continue;
         seen.add(page);
+        const sourceUrl = item.sourceUrl && source.externalPage?.({ sourceUrl: item.sourceUrl, page });
         games.push({ id: idFor(page), page, title: item.title.slice(0, 180),
           cover: source.artwork(item.cover, feed.address), origin: 'web', provider: source.displayName,
-          providerId: source.id, genres: item.genres || [], ...(item.downloadSize ? { downloadSize: item.downloadSize } : {}) });
+          providerId: source.id, genres: item.genres || [], ...(item.downloadSize ? { downloadSize: item.downloadSize } : {}),
+          ...(item.coverLookup ? { coverLookup: true } : {}), ...(sourceUrl ? { sourceUrl } : {}) });
       }
       return { games: this.#remember(games), next: feed.next };
     })().catch(error => {
